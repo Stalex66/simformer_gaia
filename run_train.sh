@@ -11,8 +11,6 @@
 #SBATCH --mail-user=sebastian.ratzenboeck@cfa.harvard.edu
 #SBATCH --account=itc_lab
 
-set -euo pipefail
-
 module purge
 module load python
 mamba activate py_gpu_cuda12.4
