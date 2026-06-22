@@ -35,6 +35,15 @@ def _none_or_int(value: str) -> int | None:
     return parsed
 
 
+def _none_or_float(value: str) -> float | None:
+    if value.lower() in {"none", "null"}:
+        return None
+    parsed = float(value)
+    if parsed < 0.0:
+        raise argparse.ArgumentTypeError("Value must be non-negative, or 'none'.")
+    return parsed
+
+
 def _csv_or_none(value: str | None) -> list[str] | None:
     if value is None or value.strip() == "":
         return None
@@ -77,6 +86,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--steps-per-epoch", type=_none_or_int, default=None)
     parser.add_argument("--batch-size", type=int, default=1024, help="Per-device batch size.")
+    parser.add_argument(
+        "--age-stratified-batches",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Spread young logAge rows across streaming batches without changing epoch-level row weights.",
+    )
+    parser.add_argument(
+        "--stratified-young-fraction",
+        type=_none_or_float,
+        default=None,
+        help="Young fraction used by streaming stratified batches. Defaults to full-parquet stats.",
+    )
+    parser.add_argument(
+        "--min-young-per-batch",
+        type=int,
+        default=0,
+        help="Optional minimum young rows per global batch. Nonzero values can change effective age weighting.",
+    )
+    parser.add_argument(
+        "--max-stratification-buffer-batches",
+        type=int,
+        default=256,
+        help="Maximum global batches to buffer while waiting for the requested young/old mix.",
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--inner-train-loop-size", type=int, default=200)
     parser.add_argument("--early-stopping-patience", type=int, default=20)
@@ -218,6 +251,11 @@ def main() -> None:
         / max(1, global_batch_size)
     )
     steps_per_epoch = args.steps_per_epoch if args.steps_per_epoch is not None else estimated_steps
+    stratified_young_fraction = (
+        float(stats["young_fraction"])
+        if args.stratified_young_fraction is None
+        else float(args.stratified_young_fraction)
+    )
 
     run_summary = {
         "config": _config_to_dict(config),
@@ -232,6 +270,10 @@ def main() -> None:
             "include_detection_global_features": not args.no_detection_global_features,
             "normalize_global_features": not args.no_global_normalization,
             "stream_batch_rows": args.stream_batch_rows,
+            "age_stratified_batches": args.age_stratified_batches,
+            "stratified_young_fraction": stratified_young_fraction,
+            "min_young_per_batch": args.min_young_per_batch,
+            "max_stratification_buffer_batches": args.max_stratification_buffer_batches,
             "validation_rows": args.validation_rows,
             "validation_scan_rows": args.validation_scan_rows,
             "init_rows": args.init_rows,
@@ -259,6 +301,14 @@ def main() -> None:
     print(f"Validation rows: {len(validation_rows)}")
     print(f"Estimated streaming steps per epoch: {estimated_steps}")
     print(f"Using steps per epoch: {steps_per_epoch}")
+    print(
+        "Streaming age stratification: "
+        f"enabled={args.age_stratified_batches} "
+        f"young_fraction={stratified_young_fraction:.6f} "
+        f"expected_young_per_global_batch={global_batch_size * stratified_young_fraction:.2f} "
+        f"min_young_per_batch={args.min_young_per_batch} "
+        f"max_buffer_batches={args.max_stratification_buffer_batches}"
+    )
 
     def batch_iterator_factory(*, epoch: int, global_batch_size: int):
         return iter_normalized_astro_training_batches(
@@ -278,6 +328,11 @@ def main() -> None:
             dust_column=None if args.dust_column.lower() in {"none", "null"} else args.dust_column,
             include_detection_global_features=not args.no_detection_global_features,
             exclude_global_row_indices=validation_rows,
+            stratify_logage_batches=args.age_stratified_batches,
+            stratified_young_fraction=stratified_young_fraction,
+            min_young_per_batch=args.min_young_per_batch,
+            max_stratification_buffer_batches=args.max_stratification_buffer_batches,
+            young_logage_max=args.young_logage_max,
         )
 
     target_epochs = args.epochs if args.epochs is not None else config.training.epochs

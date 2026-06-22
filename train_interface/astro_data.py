@@ -1399,32 +1399,59 @@ def iter_normalized_astro_training_batches(
     include_source_features: bool = False,
     exclude_global_row_indices: Any = None,
     pad_last_batch: bool = True,
+    stratify_logage_batches: bool = False,
+    stratified_young_fraction: float | None = None,
+    min_young_per_batch: int = 0,
+    max_stratification_buffer_batches: int = 256,
+    young_logage_max: float = DEFAULT_YOUNG_LOGAGE_MAX,
 ):
     if global_batch_size <= 0:
         raise ValueError("global_batch_size must be positive.")
+    if min_young_per_batch < 0:
+        raise ValueError("min_young_per_batch must be non-negative.")
+    if max_stratification_buffer_batches <= 0:
+        raise ValueError("max_stratification_buffer_batches must be positive.")
     value_means = np.asarray(value_means, dtype=np.float32)
     value_stds = np.asarray(value_stds, dtype=np.float32)
     value_stds = np.where(value_stds < 1e-8, 1.0, value_stds)
-    buffers: dict[str, list[np.ndarray]] = {"x": [], "node_features": [], "global_features": []}
-    buffered_rows = 0
-    num_theta = None
-    feature_names = None
 
-    def append_arrays(arrays: dict[str, Any]) -> None:
-        nonlocal buffered_rows, num_theta, feature_names
+    setup = _astro_stream_setup(
+        parquet_path,
+        theta_columns=theta_columns,
+        observable_columns=observable_columns,
+        include_derived_observables=include_derived_observables,
+        dust_column=dust_column,
+        include_detection_global_features=include_detection_global_features,
+        include_sky_features=include_sky_features,
+        include_source_features=include_source_features,
+    )
+    theta_columns_resolved = list(setup["theta_columns"])
+    num_theta = len(theta_columns_resolved)
+    logage_idx = theta_columns_resolved.index("logAge") if "logAge" in theta_columns_resolved else None
+    if stratify_logage_batches and logage_idx is None:
+        raise ValueError("stratify_logage_batches requires 'logAge' in theta_columns.")
+    if stratified_young_fraction is None:
+        stratified_young_fraction = 0.0
+    if not 0.0 <= float(stratified_young_fraction) <= 1.0:
+        raise ValueError("stratified_young_fraction must be in [0, 1].")
+
+    young_quota_per_batch = global_batch_size * float(stratified_young_fraction)
+    young_quota_credit = 0.0
+    pending_young_per_batch: int | None = None
+    pending_credit_after_batch = 0.0
+    max_stratification_buffer_rows = global_batch_size * int(max_stratification_buffer_batches)
+
+    def empty_buffer() -> dict[str, Any]:
+        return {"x": [], "node_features": [], "global_features": [], "rows": 0}
+
+    regular_buffer = empty_buffer()
+    young_buffer = empty_buffer()
+    old_buffer = empty_buffer()
+    rng = np.random.default_rng(seed)
+
+    def normalize_arrays(arrays: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         observed_values = arrays["observed_values"].astype(np.float32, copy=False)
         x = ((observed_values - value_means) / value_stds).astype(np.float32, copy=False)[..., None]
-        if num_theta is None:
-            num_theta = len(_astro_stream_setup(
-                parquet_path,
-                theta_columns=theta_columns,
-                observable_columns=observable_columns,
-                include_derived_observables=include_derived_observables,
-                dust_column=dust_column,
-                include_detection_global_features=include_detection_global_features,
-                include_sky_features=include_sky_features,
-                include_source_features=include_source_features,
-            )["theta_columns"])
         node_features, _ = _build_node_features(
             num_rows=x.shape[0],
             num_theta=int(num_theta),
@@ -1432,37 +1459,166 @@ def iter_normalized_astro_training_batches(
             errors=arrays["errors"],
             uncertainty_stats=uncertainty_stats,
         )
-        feature_names = list(arrays["global_feature_names"])
         global_features, _ = _normalize_global_features(
             arrays["global_features"],
-            feature_names,
+            list(arrays["global_feature_names"]),
             dust_column=dust_column,
             enabled=True,
             stats=global_feature_stats,
         )
-        buffers["x"].append(x)
-        buffers["node_features"].append(node_features.astype(np.float32, copy=False))
-        buffers["global_features"].append(global_features.astype(np.float32, copy=False))
-        buffered_rows += int(x.shape[0])
-
-    def pop_batch() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        nonlocal buffered_rows
-        if buffered_rows < global_batch_size:
-            return None
-        x = np.concatenate(buffers["x"], axis=0)
-        node_features = np.concatenate(buffers["node_features"], axis=0)
-        global_features = np.concatenate(buffers["global_features"], axis=0)
-        batch = (
-            x[:global_batch_size],
-            node_features[:global_batch_size],
-            global_features[:global_batch_size],
+        if logage_idx is None:
+            young_mask = np.zeros((x.shape[0],), dtype=bool)
+        else:
+            young_mask = arrays["state_values"][:, logage_idx] <= young_logage_max
+        return (
+            x,
+            node_features.astype(np.float32, copy=False),
+            global_features.astype(np.float32, copy=False),
+            young_mask,
         )
-        remainder = slice(global_batch_size, None)
-        buffers["x"] = [x[remainder]] if x.shape[0] > global_batch_size else []
-        buffers["node_features"] = [node_features[remainder]] if node_features.shape[0] > global_batch_size else []
-        buffers["global_features"] = [global_features[remainder]] if global_features.shape[0] > global_batch_size else []
-        buffered_rows = int(max(0, x.shape[0] - global_batch_size))
-        return batch
+
+    def append_to_buffer(buffer: dict[str, Any], x, node_features, global_features) -> None:
+        if x.shape[0] == 0:
+            return
+        buffer["x"].append(x)
+        buffer["node_features"].append(node_features)
+        buffer["global_features"].append(global_features)
+        buffer["rows"] += int(x.shape[0])
+
+    def append_arrays(arrays: dict[str, Any]) -> None:
+        x, node_features, global_features, young_mask = normalize_arrays(arrays)
+        if not stratify_logage_batches:
+            append_to_buffer(regular_buffer, x, node_features, global_features)
+            return
+        append_to_buffer(young_buffer, x[young_mask], node_features[young_mask], global_features[young_mask])
+        old_mask = ~young_mask
+        append_to_buffer(old_buffer, x[old_mask], node_features[old_mask], global_features[old_mask])
+
+    def take_from_buffer(buffer: dict[str, Any], count: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if count <= 0:
+            raise ValueError("take_from_buffer requires count > 0.")
+        if buffer["rows"] < count:
+            raise ValueError("Buffer does not contain enough rows.")
+        x = np.concatenate(buffer["x"], axis=0)
+        node_features = np.concatenate(buffer["node_features"], axis=0)
+        global_features = np.concatenate(buffer["global_features"], axis=0)
+        taken = (x[:count], node_features[:count], global_features[:count])
+        if x.shape[0] > count:
+            buffer["x"] = [x[count:]]
+            buffer["node_features"] = [node_features[count:]]
+            buffer["global_features"] = [global_features[count:]]
+        else:
+            buffer["x"] = []
+            buffer["node_features"] = []
+            buffer["global_features"] = []
+        buffer["rows"] = int(x.shape[0] - count)
+        return taken
+
+    def pop_regular_batch() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        if regular_buffer["rows"] < global_batch_size:
+            return None
+        return take_from_buffer(regular_buffer, global_batch_size)
+
+    def pop_stratified_batch() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        nonlocal young_quota_credit, pending_young_per_batch, pending_credit_after_batch
+        if pending_young_per_batch is None:
+            credit = young_quota_credit + young_quota_per_batch
+            pending_young_per_batch = min(int(math.floor(credit)), global_batch_size)
+            pending_credit_after_batch = credit - pending_young_per_batch
+            if (
+                min_young_per_batch > 0
+                and float(stratified_young_fraction) > 0.0
+                and pending_young_per_batch == 0
+            ):
+                pending_young_per_batch = min(int(min_young_per_batch), global_batch_size)
+                pending_credit_after_batch = max(0.0, credit - pending_young_per_batch)
+
+        young_per_batch = min(int(pending_young_per_batch), global_batch_size)
+        old_per_batch = global_batch_size - young_per_batch
+        if young_per_batch == 0:
+            if old_buffer["rows"] < global_batch_size:
+                return None
+            young_quota_credit = pending_credit_after_batch
+            pending_young_per_batch = None
+            return take_from_buffer(old_buffer, global_batch_size)
+        if young_buffer["rows"] < young_per_batch or old_buffer["rows"] < old_per_batch:
+            total_buffered = int(young_buffer["rows"]) + int(old_buffer["rows"])
+            if total_buffered < max_stratification_buffer_rows or total_buffered < global_batch_size:
+                return None
+            young_count = min(int(young_buffer["rows"]), young_per_batch)
+            old_count = global_batch_size - young_count
+            if int(old_buffer["rows"]) < old_count:
+                old_count = min(int(old_buffer["rows"]), old_count)
+                young_count = global_batch_size - old_count
+            if int(young_buffer["rows"]) < young_count or int(old_buffer["rows"]) < old_count:
+                return None
+            parts = []
+            if young_count:
+                parts.append(take_from_buffer(young_buffer, young_count))
+            if old_count:
+                parts.append(take_from_buffer(old_buffer, old_count))
+            young_shortfall = max(0, young_per_batch - young_count)
+            young_quota_credit = pending_credit_after_batch + young_shortfall
+            pending_young_per_batch = None
+            batch = tuple(np.concatenate([part[idx] for part in parts], axis=0) for idx in range(3))
+            permutation = rng.permutation(batch[0].shape[0])
+            return tuple(part[permutation] for part in batch)
+        young = take_from_buffer(young_buffer, young_per_batch)
+        old = take_from_buffer(old_buffer, old_per_batch) if old_per_batch else None
+        young_quota_credit = pending_credit_after_batch
+        pending_young_per_batch = None
+        if old is None:
+            batch = young
+        else:
+            batch = tuple(np.concatenate([young[idx], old[idx]], axis=0) for idx in range(3))
+        permutation = rng.permutation(batch[0].shape[0])
+        return tuple(part[permutation] for part in batch)
+
+    def pad_batch(x: np.ndarray, node_features: np.ndarray, global_features: np.ndarray):
+        if x.shape[0] == global_batch_size:
+            return x, node_features, global_features
+        pad_count = global_batch_size - x.shape[0]
+        pad_indices = np.arange(pad_count) % x.shape[0]
+        return (
+            np.concatenate([x, x[pad_indices]], axis=0),
+            np.concatenate([node_features, node_features[pad_indices]], axis=0),
+            np.concatenate([global_features, global_features[pad_indices]], axis=0),
+        )
+
+    def flush_buffer(buffer: dict[str, Any]):
+        if not buffer["rows"]:
+            return None
+        x = np.concatenate(buffer["x"], axis=0)
+        node_features = np.concatenate(buffer["node_features"], axis=0)
+        global_features = np.concatenate(buffer["global_features"], axis=0)
+        return x, node_features, global_features
+
+    def leftover_batches():
+        if not pad_last_batch:
+            return
+        if not stratify_logage_batches:
+            values = flush_buffer(regular_buffer)
+            if values is not None:
+                yield pad_batch(*values)
+            return
+        parts = [
+            part
+            for part in (flush_buffer(young_buffer), flush_buffer(old_buffer))
+            if part is not None
+        ]
+        if not parts:
+            return
+        x = np.concatenate([part[0] for part in parts], axis=0)
+        node_features = np.concatenate([part[1] for part in parts], axis=0)
+        global_features = np.concatenate([part[2] for part in parts], axis=0)
+        cursor = 0
+        while cursor < x.shape[0]:
+            stop = min(cursor + global_batch_size, x.shape[0])
+            batch = (x[cursor:stop], node_features[cursor:stop], global_features[cursor:stop])
+            if batch[0].shape[0] < global_batch_size:
+                batch = pad_batch(*batch)
+            yield batch
+            cursor = stop
 
     for arrays in iter_astro_record_arrays(
         parquet_path,
@@ -1480,19 +1636,11 @@ def iter_normalized_astro_training_batches(
         exclude_global_row_indices=exclude_global_row_indices,
     ):
         append_arrays(arrays)
-        while buffered_rows >= global_batch_size:
-            batch = pop_batch()
-            if batch is not None:
-                yield batch
+        while True:
+            batch = pop_stratified_batch() if stratify_logage_batches else pop_regular_batch()
+            if batch is None:
+                break
+            yield batch
 
-    if pad_last_batch and buffered_rows:
-        x = np.concatenate(buffers["x"], axis=0)
-        node_features = np.concatenate(buffers["node_features"], axis=0)
-        global_features = np.concatenate(buffers["global_features"], axis=0)
-        pad_count = global_batch_size - x.shape[0]
-        pad_indices = np.arange(pad_count) % x.shape[0]
-        yield (
-            np.concatenate([x, x[pad_indices]], axis=0),
-            np.concatenate([node_features, node_features[pad_indices]], axis=0),
-            np.concatenate([global_features, global_features[pad_indices]], axis=0),
-        )
+    for batch in leftover_batches():
+        yield batch

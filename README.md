@@ -101,7 +101,9 @@ python evaluate_astro_model.py \
 For HPC runs over the full parquet, use the streaming launcher instead of setting
 `--max-rows none` in the subset trainer. The streaming launcher first computes full-dataset
 normalization statistics, then streams normalized parquet batches into the same Simformer update
-loop without materializing all 69M rows in memory.
+loop without materializing all 69M rows in memory. Age-stratified streaming batches are enabled
+by default: the launcher uses the full-parquet `logAge <= 7.8` fraction to distribute young rows
+across batches without changing per-epoch row weights.
 
 ```bash
 python train_astro_model_streaming.py \
@@ -111,6 +113,9 @@ python train_astro_model_streaming.py \
   --epochs 10 \
   --batch-size 1024 \
   --stream-batch-rows 65536 \
+  --age-stratified-batches \
+  --min-young-per-batch 0 \
+  --max-stratification-buffer-batches 256 \
   --validation-rows 16384 \
   --validation-scan-rows 2000000 \
   --wandb-mode online
@@ -118,6 +123,10 @@ python train_astro_model_streaming.py \
 
 For quick debugging only, add `--stats-scan-rows 100000 --steps-per-epoch 10`. Do not use
 those caps for the actual full-data run.
+Use `--no-age-stratified-batches` for purely sequential faithful streaming. Use
+`--stratified-young-fraction` or nonzero `--min-young-per-batch` only deliberately, because those
+can change the effective training age prior. `--max-stratification-buffer-batches` bounds memory
+when the row-group order is temporarily old-heavy.
 
 The repository is currently trimmed to the compact synthetic workflow plus the mock-galaxy astro adapter. The previous benchmark stack has been removed for now.
 
