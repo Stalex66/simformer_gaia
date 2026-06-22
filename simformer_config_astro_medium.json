@@ -1,0 +1,50 @@
+{
+    "SDEConfig": {
+        "T": 1.0,
+        "T_min": 1e-2,
+        "sigma_min": 1e-3,
+        "sigma_max": 15.0
+    },
+    "SimformerConfig": {
+        "dim_value": 32,
+        "dim_id": 32,
+        "dim_condition": 16,
+        "value_embedding": "repeat"
+    },
+    "TransformerConfig": {
+        "num_heads": 4,
+        "num_layers": 4,
+        "attn_size": 64,
+        "widening_factor": 4
+    },
+    "TrainingConfig": {
+        "epochs": 1000,
+        "optimizer": "adamw",
+        "weight_decay": 1e-4,
+        "lr_schedule": "cosine",
+        "lr_warmup_steps": 500,
+        "lr_decay_steps": 0,
+        "lr_end_fraction": 0.05,
+        "validation_fraction": 0.1,
+        "validation_steps": 5,
+        "validation_batch_size": 0,
+        "condition_probability": 0.2,
+        "posterior_mask_fraction": 0.5,
+        "joint_mask_fraction": 0.15,
+        "posterior_condition_node_ids": [2, 3, 4],
+        "posterior_subset_probability": 0.7,
+        "posterior_observable_feature_index": 1,
+        "stratified_batching": false,
+        "stratified_batch_node_id": -1,
+        "stratified_batch_threshold": 7.8,
+        "best_model_filename": "best_model.pkl",
+        "save_epoch_checkpoints": false,
+        "wandb_project": "simformer-gaia",
+        "wandb_entity": "",
+        "wandb_run_name": "",
+        "wandb_mode": "offline"
+    },
+    "DiffusionConfig": {
+        "time_steps": 512
+    }
+}

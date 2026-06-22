@@ -7,7 +7,7 @@ from jaxtyping import Array, PyTree
 
 import haiku as hk
 
-from probjax.nn.helpers import GaussianFourierEmbedding, SinusoidalEmbedding
+from probjax.nn.embeddings import GaussianFourierEmbedding, SinusoidalEmbedding
 
 
 def scalarize(data: PyTree) -> PyTree:
@@ -325,4 +325,3 @@ class StructuredTokenizer(Tokenizer):
         if self.learn_node_embeding:
             out = jax.lax.stop_gradient(out)
         return out
-

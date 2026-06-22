@@ -6,47 +6,120 @@ Amortized Bayesian inference trains neural networks to solve stochastic inferenc
 
 ## Installation
 
-If you have conda installed, you should first load a new environment. A minimal environment with
-recommended cuda version for JAX is provided in `src/environment.yml`.
+Install the Python dependencies from the repo root. In this trimmed checkout the active code paths are rooted at `probjax/` and `train_interface/`; the older benchmark package layout does not apply here.
 
 ```bash
-conda env create --file=src/environment.yml
-conda activate simformer
-pip install -e src/probjax[cuda]
-pip install -e src/scoresbibm
+pip install -r requirements_nocuda.txt
+pip install -e ./probjax
 ```
 
-We recommend installing it on a CUDA capable machine, as the experiments heavily benefit
-from GPU acceleration. The above will install the CUDA version of JAX. If you do not have 
-a CUDA capable machine, you can install the CPU version by dropping the `[cuda]` flag. 
-
-
-## Reproducing the experiments
-### Running the experiments
-
-We use [Hydra](https://github.com/facebookresearch/hydra) to manage the configurations.  See `src/scoresbibm/config` for all configurations and defaults.
-
-A new command-line script `scoresbi` is installed, which can be used to launch all experiments. To see all available configurations, run
+For CUDA machines, install the GPU requirements and the CUDA-enabled `probjax` extra:
 
 ```bash
-scoresbi -h
+pip install -r requirements.txt
+pip install -e ./probjax[cuda]
 ```
-This command can be used to train and evaluate Simformer variants or baselines, for example by using
+
+The compact training workflow in this branch has been refactored around the reusable `train_interface.experiment` module.
+
+
+### Astro workflow
+
+The astro setup and training code now lives in `train_interface.experiment`. The notebook `compact_version.ipynb` is a thin front-end over that module.
+
+Minimal synthetic smoke test:
+
+```python
+import jax.random as jrandom
+from train_interface.experiment import SimformerExperiment
+
+experiment = SimformerExperiment.from_synthetic_example(
+    config_path="simformer_config.json",
+    master_key=jrandom.PRNGKey(5),
+    num_samples=2**13,
+    include_metadata=False,
+)
+experiment.fit(epochs=10)
+samples = experiment.sample(jrandom.PRNGKey(0), (1000,))
+```
+
+For the metadata-aware synthetic workflow with per-node features and the global context token, use `compact_version.ipynb`. After training, run the held-out evaluation script to generate TARP, posterior-mean, joint-sample, and corner-plot diagnostics:
 
 ```bash
-scoresbi method=score_transformer task=two_moons
+python evaluate_compact_model.py --checkpoint model_checkpoint/best_model.pkl --output-dir evaluation_outputs
 ```
-It will train and evaluate a Simformer with default arguments on the two moons dataset.
 
-To run specific experiments, you can use the `experiment` group. This will run a **sweep** over multiple configurations, requiring a specific `launcher` to be specified. By default, the `slurm submitit` launcher is used, which requires SLURM to be installed on your system. You likely need to adjust some configurations in `src/scoresbibm/config/launcher/slurm.yaml` and `src/scoresbibm/config/partition` to your system (to whatever compute resources and partitions exist on your system).
+To train from the mock-galaxy parquet, use the astro adapter. By default it uses
+`feh,m_init,logAge,rad,logL,logT,logg,Av` as theta nodes and metadata-aware observable nodes:
+the 19 Gaia/2MASS/WISE/PS1/DECam observed-value columns, `parallax_snr`, and the available color indices.
+Per-node features carry theta/measurement type, detectability, and normalized log uncertainty. The global token carries
+detection summaries and `Av_2d_infinity` when that column is present; sky coordinates, source bookkeeping, raw
+`det_mask_u32`, and `distance_obs` are excluded by default.
 
-You can also use the `local` launcher to run experiments locally (not recommended for larger experiments).
+```python
+import jax.random as jrandom
+from train_interface.experiment import SimformerExperiment
 
-To run the SBIBM benchmark for all Simformer variants (without baselines) run
+experiment = SimformerExperiment.from_astro_parquet(
+    "/Users/ratzenboe/Documents/work/data_local/mock_galaxy/processed/filledNANs_emulator_gaiafull/galaxia_clusters_fields1234_balanced_young_filledNANs.parquet",
+    max_rows=100_000,
+    init_key=jrandom.PRNGKey(5),
+    checkpoint_dir="model_checkpoint_astro",
+)
+experiment.fit(epochs=10)
+```
+
+For the first logAge-aware astro pilot, prefer the training launcher. It scans more rows than it keeps
+and randomly samples within parquet row groups, which avoids taking source-ordered prefixes from the file:
 
 ```bash
-scoresbi +experiment=bm
+python train_astro_model.py \
+  --max-rows 100000 \
+  --scan-rows 2000000 \
+  --target-young-fraction none \
+  --young-logage-max 7.8 \
+  --checkpoint-dir model_checkpoint_astro \
+  --wandb-mode offline
 ```
+
+By default the launcher uses stratified logAge batches: the loaded dataset remains faithful, but
+`logAge <= 7.8` rows are distributed across batch schedules instead of being left to random clustering.
+The optional `--target-young-fraction` flag can deliberately build a young-enriched proposal set for stress tests,
+but that changes the effective `logAge` prior unless the loss or posterior samples are corrected.
+
+After training, evaluate the best checkpoint on a fresh faithful test subset. The evaluator rebuilds the training
+normalizers from `astro_training_setup.json`, then saves logAge-split posterior diagnostics:
+
+```bash
+python evaluate_astro_model.py \
+  --checkpoint model_checkpoint_astro/best_model.pkl \
+  --output-dir evaluation_outputs_astro \
+  --test-rows 2048 \
+  --test-scan-rows 200000
+```
+
+For HPC runs over the full parquet, use the streaming launcher instead of setting
+`--max-rows none` in the subset trainer. The streaming launcher first computes full-dataset
+normalization statistics, then streams normalized parquet batches into the same Simformer update
+loop without materializing all 69M rows in memory.
+
+```bash
+python train_astro_model_streaming.py \
+  --parquet-path /n/holystore01/LABS/itc_lab/Lab/to-Sebastian/filledNANs_emulator_galaxyfull/galaxia_clusters_fields1234_balanced_young_filledNANs.parquet \
+  --checkpoint-dir model_checkpoint_astro_fields1234_streaming \
+  --config-path simformer_config_astro_medium.json \
+  --epochs 10 \
+  --batch-size 1024 \
+  --stream-batch-rows 65536 \
+  --validation-rows 16384 \
+  --validation-scan-rows 2000000 \
+  --wandb-mode online
+```
+
+For quick debugging only, add `--stats-scan-rows 100000 --steps-per-epoch 10`. Do not use
+those caps for the actual full-data run.
+
+The repository is currently trimmed to the compact synthetic workflow plus the mock-galaxy astro adapter. The previous benchmark stack has been removed for now.
 
 ### Creating the plots
 

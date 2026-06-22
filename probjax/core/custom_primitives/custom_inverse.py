@@ -3,30 +3,32 @@ import jax
 import jax.numpy as jnp
 
 jax.numpy.set_printoptions(precision=3, suppress=True)
-from jax import core
-
-from jax import linear_util as lu
 from functools import partial, update_wrapper
 
 from jax.tree_util import tree_flatten, tree_unflatten, tree_leaves, tree_map
 from jax.interpreters import ad, batching
-from jax._src import ad_util
-
-from jax.core import Primitive, CallPrimitive
-from jax._src.util import weakref_lru_cache, cache
-from jax._src import util
 
 from typing import Any, Callable
-from jax._src.util import safe_map
-from jax._src.api_util import (
-    flatten_fun_nokwargs,
-    argnums_partial,
-    flatten_fun_nokwargs,
-    shaped_abstractify,
-)
-
 from jax.interpreters import mlir
 from jax.interpreters import partial_eval as pe
+
+from probjax._compat import (
+    ad_util,
+    argnums_partial,
+    batch_jaxpr,
+    eval_jaxpr,
+    flatten_fun_nokwargs,
+    Primitive,
+    cache,
+    core,
+    debug_info,
+    get_closed_jaxpr_consts,
+    lu,
+    new_sublevel,
+    register_spmd_batcher,
+    safe_map,
+    shaped_abstractify,
+)
 
 # This is a custom primitive that allows us to define custom inverse functions
 # While most stuff can be inverted by inverting all primitives for some functions it is necessary or more efficient to define a custom inverse function
@@ -37,14 +39,14 @@ custom_inverse_call_p.multiple_results = True
 
 @custom_inverse_call_p.def_impl
 def custom_inverse_call_impl(*args, forward_jaxpr, inverse_jaxpr, **params):
-    with core.new_sublevel():
-        ans = core.eval_jaxpr(forward_jaxpr.jaxpr, forward_jaxpr.literals, *args)
+    with new_sublevel():
+        ans = eval_jaxpr(forward_jaxpr.jaxpr, get_closed_jaxpr_consts(forward_jaxpr), *args)
     return ans
 
 
 @custom_inverse_call_p.def_abstract_eval
 def custom_inverse_call_abstract_eval(*args, forward_jaxpr, inverse_jaxpr, **params):
-    with core.new_sublevel():
+    with new_sublevel():
         return forward_jaxpr.out_avals
 
 
@@ -57,7 +59,6 @@ def custom_inverse_call_lowering(ctx, *args, forward_jaxpr, inverse_jaxpr, **par
 mlir.register_lowering(custom_inverse_call_p, custom_inverse_call_lowering)
 
 
-@jax.util.cache()
 def process_jvp(forward_jaxpr, tangents):
     nonzeros = [type(t) is not ad_util.Zero for t in tangents]
     forward_jvp_jaxpr, forward_out_nz = ad.jvp_jaxpr(
@@ -71,7 +72,7 @@ def process_jvp(forward_jaxpr, tangents):
 def custom_inverse_jvp(primals, tangents, forward_jaxpr, inverse_jaxpr, **params):
     forward_jvp_jaxpr, nonzero_tangents = process_jvp(forward_jaxpr, tangents)
 
-    new_primals, new_tangent = core.eval_jaxpr(
+    new_primals, new_tangent = eval_jaxpr(
         forward_jvp_jaxpr.jaxpr, forward_jvp_jaxpr.consts, *primals, *nonzero_tangents
     )
 
@@ -106,7 +107,7 @@ def batch_custom_inverse_call(
     args = [batching.bdim_at_front(x, d, axis_size) for x, d in zip(args, dims)]
 
     # Batched jaxprs
-    batched_forward_fn, out_size1 = batching.batch_jaxpr(
+    batched_forward_fn, out_size1 = batch_jaxpr(
         forward_jaxpr,
         axis_size,
         in_batched1,
@@ -115,7 +116,7 @@ def batch_custom_inverse_call(
         spmd_axis_name,
         main_type,
     )
-    batched_inverse_fn, _ = batching.batch_jaxpr(
+    batched_inverse_fn, _ = batch_jaxpr(
         inverse_jaxpr,
         axis_size,
         in_batched2,
@@ -143,7 +144,7 @@ def custom_inverse_transpose(*args, **kwargs):
     return ad.call_transpose(custom_inverse_call_p, *args, **kwargs)
 
 
-batching.spmd_axis_primitive_batchers[custom_inverse_call_p] = batch_custom_inverse_call
+register_spmd_batcher(custom_inverse_call_p, batch_custom_inverse_call)
 batching.axis_primitive_batchers[custom_inverse_call_p] = partial(
     batch_custom_inverse_call, None
 )
@@ -162,7 +163,7 @@ def is_hashable(obj):
 # TODO: Add support other tracer support!
 
 
-@jax._src.util.cache()
+@cache()
 def trace_forward_inverse(
     f,
     f_inv,
@@ -170,13 +171,13 @@ def trace_forward_inverse(
     inv_argnum,
     in_avals,
     in_tree,
-    name,
+    forward_debug,
+    inverse_debug,
 ):
     # print(in_avals)
     # Forward
     f, out_tree = flatten_fun_nokwargs(f, in_tree)  # type: ignore
-    debug = pe.debug_info(f.f, in_tree, out_tree, False, name or "<unknown>")
-    jaxpr, out_avals, consts = pe.trace_to_jaxpr_dynamic(f, in_avals, debug)
+    jaxpr, out_avals, consts = pe.trace_to_jaxpr_dynamic(f, in_avals)
     forward_jaxpr = core.ClosedJaxpr(jaxpr, consts)
     out_tree = out_tree()
 
@@ -187,7 +188,7 @@ def trace_forward_inverse(
     inv_in_avals[i] = out_avals[0]
     # print(inv_in_avals)
 
-    jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(f_inv, inv_in_avals, debug)
+    jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(f_inv, inv_in_avals)
     inverse_jaxpr = core.ClosedJaxpr(jaxpr, consts)
 
     return forward_jaxpr, inverse_jaxpr, out_tree
@@ -224,14 +225,30 @@ class custom_inverse:
 
     def __call__(self, *args, **params) -> Any:
         name = getattr(self.fun, "__name__", str(self.fun))
-        if not self.inv_fun:
+        if not hasattr(self, "inv_fun"):
             msg = f"No inverse defined for custom_inverse function {name} using definv."
             raise AttributeError(msg)
-        inv_name = getattr(self.inv_fun, "__name__", str(self.inv_fun))
+        static_argnums = self.static_argnums or ()
+        forward_debug = debug_info(
+            "custom_inverse",
+            self.fun,
+            args,
+            params,
+            static_argnums=static_argnums,
+        )
+        inverse_debug = debug_info(
+            "custom_inverse_inverse",
+            self.inv_fun_and_log_det,
+            args,
+            params,
+            static_argnums=static_argnums,
+        )
 
         # We can only invert with respect to specific dynamic arguments. All others are assumed to be static!
-        f = lu.wrap_init(self.fun, params=params)
-        f_inv = lu.wrap_init(self.inv_fun_and_log_det, params=params)
+        f = lu.wrap_init(self.fun, params=params, debug_info=forward_debug)
+        f_inv = lu.wrap_init(
+            self.inv_fun_and_log_det, params=params, debug_info=inverse_debug
+        )
 
         # Dynamic and static args for forward and inverse
         if self.static_argnums is None:
@@ -267,7 +284,8 @@ class custom_inverse:
             self.inv_argnum,
             in_avals,
             in_tree,
-            name,
+            forward_debug,
+            inverse_debug,
         )
 
         out_flat = custom_inverse_call_p.bind(

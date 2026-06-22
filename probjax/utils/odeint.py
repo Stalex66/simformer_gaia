@@ -5,13 +5,13 @@ import jax.random as jrandom
 from jax import lax
 from jax import core
 from jax.tree_util import tree_leaves
-from jax.util import safe_map as map
 from functools import partial
 from jaxtyping import Array, Float, PyTree, Int
 from typing import Callable, Optional
 
 
 from probjax.core import custom_inverse
+from probjax._compat import safe_map
 from probjax.utils.interpolation import linear_interpolation
 from probjax.utils.solver import root
 from probjax.utils.linalg import is_triangular_matrix
@@ -20,6 +20,7 @@ from probjax.utils.jaxutils import ravel_arg_fun, ravel_args
 
 METHOD_STEP_FN = {}
 METHOD_INFO = {}
+map = safe_map
 
 
 def register_method(name: str, step_fn: Callable, info: Optional[dict] = None):

@@ -4,17 +4,10 @@ import glob
 import jax
 import jax.numpy as jnp
 import jax.random as jrandom
-from jaxtyping import Array
 import pickle
 
 
-def marginalize(x: Array):
-    # x is a single datapoint (vmap for batch)
-    nan_indices = jnp.isnan(x)
-    edge_mask = ~(nan_indices[:, None] | nan_indices[None, :])
-    return edge_mask
-
-def marginalize_node(rng: jrandom.PRNGKey, edge_mask: Array):
+def marginalize_node(rng: jrandom.PRNGKey, edge_mask):
     # Remove a random node from the graph's adjacency matrix
     idx = jax.random.choice(rng, jnp.arange(edge_mask.shape[0]), shape=(1,), replace=False)
     edge_mask = edge_mask.at[idx, :].set(False)  # Remove outgoing edges

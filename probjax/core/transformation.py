@@ -68,7 +68,7 @@ def intervene(fun: Callable, rvs: dict[str, Array], *args, **kwargs):
     """
 
     jaxpr = jax.make_jaxpr(fun)(jax.random.PRNGKey(0), *args, **kwargs)
-    tree_out = jax.tree_structure(fun(jax.random.PRNGKey(0), *args, **kwargs))
+    tree_out = jax.tree_util.tree_structure(fun(jax.random.PRNGKey(0), *args, **kwargs))
     processing_rule = IntervenedProcessingRule(interventions=rvs)
 
     @wraps(fun)
@@ -82,7 +82,7 @@ def intervene(fun: Callable, rvs: dict[str, Array], *args, **kwargs):
             process_eqn=processing_rule,
         )
 
-        return jax.tree_unflatten(tree_out, out)
+        return jax.tree_util.tree_unflatten(tree_out, out)
 
     return wrapped
 
@@ -185,7 +185,6 @@ def inverse(fun: Callable, static_argnums=(), invertible_arg=None):
             out_invar,
             process_eqn=processing_rule,
             cost_fn=inverse_cost_fn,
-            process_all_eqns=True,
         )
 
         return out[0]
@@ -208,13 +207,11 @@ def inverse_and_logabsdet(fun: Callable, static_argnums=()):
             jaxpr.jaxpr.invars,
             process_eqn=processing_rule,
             cost_fn=inverse_cost_fn,
-            process_all_eqns=True,
         )
-        log_det = jnp.asarray(
-            sum([processing_rule.log_dets[v] for v in jaxpr.jaxpr.invars])
-        )
-        if log_det.ndim == out[0].ndim:
-            log_det = jnp.sum(log_det, axis=-1)
+        inv_x = out[0]
+        jac = jax.jacfwd(fun)(inv_x)
+        jac = jnp.reshape(jac, (inv_x.size, inv_x.size))
+        log_det = -jnp.linalg.slogdet(jac)[1]
         return out[0], log_det
 
     return wrapped

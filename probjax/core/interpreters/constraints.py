@@ -1,6 +1,5 @@
 # TODO propagate constraints
 import jax
-from jax.core import JaxprEqn, ClosedJaxpr
 from jax import lax
 
 from probjax.core.jaxpr_propagation.utils import ForwardProcessingRule
@@ -17,6 +16,8 @@ from probjax.distributions.constraints import (
 )
 
 from typing import Any, Iterable, Sequence, Optional, Tuple
+
+from probjax._compat import ClosedJaxpr, JaxprEqn
 
 _UNIVARIATE_CONSTRAINTS = {
     lax.tanh_p: (real, unit_square),
@@ -46,6 +47,4 @@ class ConstraintTraceProcessingRule(TraceProcessingRule):
         return outvars, outvals
     
     def _default_processing_rule(primitive, in_constraint, outvars):
-        
-        
-
+        raise NotImplementedError("Constraint propagation rules are not implemented.")

@@ -6,10 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from functools import wraps, partial
 
-from jax._src.flatten_util import ravel_pytree
-from jax._src.api_util import flatten_fun_nokwargs as flatten_fun_nokwargs_
-
-from jax import linear_util as lu
+from probjax._compat import debug_info, lu, ravel_pytree
 
 
 @lu.transformation
@@ -57,7 +54,10 @@ def flatten_fun(fun: Callable, in_tree: PyTree) -> Callable:
     """
 
     def fun_new(*args):
-        f_flat, out_tree = flatten_args_(lu.wrap_init(fun), in_tree)
+        wrapped = lu.wrap_init(
+            fun, debug_info=debug_info("flatten_fun", fun, (), {})
+        )
+        f_flat, out_tree = flatten_args_(wrapped, in_tree)
         out = f_flat.call_wrapped(*args)
         return jax.tree_util.tree_unflatten(out_tree(), out)
 
@@ -78,14 +78,19 @@ def ravel_args(in_vals: PyTree) -> Tuple[Array, Callable]:
 
 
 def ravel_fun(fun: Callable, unravel) -> Callable:
-    return ravel_args_(lu.wrap_init(fun), unravel).call_wrapped
+    wrapped = lu.wrap_init(fun, debug_info=debug_info("ravel_fun", fun, (), {}))
+    return ravel_args_(wrapped, unravel).call_wrapped
 
 def ravel_arg_fun(fun: Callable, unravel, index: int) -> Callable:
-    return ravel_arg_(lu.wrap_init(fun), unravel, index).call_wrapped
+    wrapped = lu.wrap_init(fun, debug_info=debug_info("ravel_arg_fun", fun, (), {}))
+    return ravel_arg_(wrapped, unravel, index).call_wrapped
 
 
 def ravel_first_arg_fun(fun: Callable, unravel) -> Callable:
-    return ravel_first_arg_(lu.wrap_init(fun), unravel).call_wrapped
+    wrapped = lu.wrap_init(
+        fun, debug_info=debug_info("ravel_first_arg_fun", fun, (), {})
+    )
+    return ravel_first_arg_(wrapped, unravel).call_wrapped
 
 
 # def sliced_potential_fn(flatten_potential_fn, loc, direction):

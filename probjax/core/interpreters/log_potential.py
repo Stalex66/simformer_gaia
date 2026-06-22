@@ -1,13 +1,14 @@
 import math
 
 import jax
-from jax.core import JaxprEqn, Jaxpr, eval_jaxpr
 from jaxtyping import Array
 
 from probjax.core.jaxpr_propagation.utils import ForwardProcessingRule
 from probjax.core.custom_primitives.random_variable import rv_p
 
 from typing import Callable, Sequence, Optional, Dict
+
+from probjax._compat import Jaxpr, JaxprEqn, eval_jaxpr
 
 
 def potential_cost_fn(

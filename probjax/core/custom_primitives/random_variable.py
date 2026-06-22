@@ -1,34 +1,39 @@
-from jax.core import (
-    Primitive,
-    ClosedJaxpr,
-    new_sublevel,
-    eval_jaxpr,
-    ShapedArray,
-)
-
 import jax
 import jax.random as jrandom
 from jax import tree_util
-from jax import linear_util as lu
-from jax._src import api_util
-from jax._src import ad_util
-from jax._src import util
 from typing import Hashable, Callable
-from jax._src import effects
 from jax.interpreters import ad
 from jax.interpreters import batching
 from jax.interpreters import mlir
-from jax.interpreters.batching import batch_jaxpr
 from jax.interpreters import partial_eval as pe
-
-from jax._src.util import safe_map as map
 
 from functools import partial
 
+from probjax._compat import (
+    ClosedJaxpr,
+    Primitive,
+    ShapedArray,
+    ad_util,
+    batch_jaxpr,
+    cache,
+    core,
+    debug_info,
+    eval_jaxpr,
+    flatten_fun_nokwargs,
+    gensym,
+    get_closed_jaxpr_consts,
+    lu,
+    new_sublevel,
+    register_spmd_batcher,
+    safe_map,
+    shaped_abstractify,
+    util,
+)
 
 from probjax.distributions.distribution import Distribution
 
 __all__ = ["rv", "rv_p"]
+map = safe_map
 
 
 def _sample_distribution(dist: Distribution, key, *args, shape=(), **kwargs):
@@ -40,40 +45,38 @@ def _log_prob_distribution(dist: Distribution, value, *args, **kwargs):
 
 
 # This maybe should be refactored
-@util.cache()
+@cache()
 def _sampling_logprobs_jaxprs_with_common_consts(sampling_fn, log_prob_fn):
     wrapped_sampling_fn = lu.wrap_init(sampling_fn)
     in_avals = [
         ShapedArray((2,), jax.numpy.uint32),
     ]  # The PRNG Key!
     in_tree = tree_util.tree_structure(in_avals)
-    flat_wrapped_sampling_fn, out_tree = api_util.flatten_fun_nokwargs(  # type: ignore
+    flat_wrapped_sampling_fn, out_tree = flatten_fun_nokwargs(  # type: ignore
         wrapped_sampling_fn, in_tree
     )
-    debug = pe.debug_info(sampling_fn, in_tree, out_tree, False, "sampling_fn")
+    debug = debug_info("sampling_fn", sampling_fn, (), {})
     sampling_jaxpr, sampling_out_avals, sampling_consts = pe.trace_to_jaxpr_dynamic(
-        flat_wrapped_sampling_fn, in_avals, debug
+        flat_wrapped_sampling_fn, in_avals
     )
 
     wrapped_log_prob_fn = lu.wrap_init(log_prob_fn)
     log_prob_operands = sampling_out_avals
     flat_log_prob_operands, log_prob_in_tree = tree_util.tree_flatten(log_prob_operands)
-    flat_wrapped_log_prob_fn, log_prob_out_tree = api_util.flatten_fun_nokwargs(  # type: ignore
+    flat_wrapped_log_prob_fn, log_prob_out_tree = flatten_fun_nokwargs(  # type: ignore
         wrapped_log_prob_fn, log_prob_in_tree
     )
-    debug = pe.debug_info(
-        log_prob_fn, log_prob_in_tree, log_prob_out_tree, False, "log_prob_fn"
-    )
+    debug = debug_info("log_prob_fn", log_prob_fn, (), {})
     log_prob_jaxpr, log_prob_out_avals, log_prob_consts = pe.trace_to_jaxpr_dynamic(
-        flat_wrapped_log_prob_fn, flat_log_prob_operands, debug
+        flat_wrapped_log_prob_fn, flat_log_prob_operands
     )
 
     jaxprs = [sampling_jaxpr, log_prob_jaxpr]
     consts = [sampling_consts, log_prob_consts]
     # out_trees = [sampling_out_trees, log_prob_out_trees]
 
-    newvar = jax._src.core.gensym(jaxprs, suffix="_")  # type: ignore
-    all_const_avals = [map(api_util.shaped_abstractify, consts) for consts in consts]
+    newvar = gensym(jaxprs, suffix="_")
+    all_const_avals = [map(shaped_abstractify, consts) for consts in consts]
     unused_const_vars = [map(newvar, const_avals) for const_avals in all_const_avals]
 
     def pad_jaxpr_constvars(i, jaxpr):
@@ -134,7 +137,7 @@ def rv(dist: Distribution, name: Hashable) -> Callable:
 def _rv_impl(*args, **params):
     with new_sublevel():
         call_jaxpr = params["sampling_fn_jaxpr"]
-        return eval_jaxpr(call_jaxpr.jaxpr, call_jaxpr.literals, *args)
+        return eval_jaxpr(call_jaxpr.jaxpr, get_closed_jaxpr_consts(call_jaxpr), *args)
 
 
 def _rv_abstract_eval(*args, **params):
@@ -229,7 +232,7 @@ rv_p = Primitive("random_variable")
 rv_p.multiple_results = True
 rv_p.def_impl(_rv_impl)
 rv_p.def_abstract_eval(_rv_abstract_eval)
-batching.spmd_axis_primitive_batchers[rv_p] = _rv_batching_rule
+register_spmd_batcher(rv_p, _rv_batching_rule)
 batching.axis_primitive_batchers[rv_p] = partial(_rv_batching_rule, None)
 mlir.register_lowering(rv_p, _rv_lowering)
 ad.primitive_transposes[rv_p] = _rv_transpose_rule

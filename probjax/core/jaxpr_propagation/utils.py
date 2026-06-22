@@ -1,23 +1,30 @@
 from abc import ABC, abstractmethod
 
 import jax
-from jax.core import Jaxpr, JaxprEqn, Literal, Var, Atom, ClosedJaxpr
-from jax.tree_util import tree_flatten, tree_unflatten
-from jax._src.api_util import (
-    flatten_fun_nokwargs,
-    argnums_partial_except,
-    flatten_fun,
-    flatten_fun_nokwargs,
-    shaped_abstractify,
-)
+from jax.tree_util import tree_flatten
 
-from jax._src.util import safe_map as map
 from typing import Callable, Sequence, Tuple, Union, Optional, Any
 from jaxtyping import Array
+
+from probjax._compat import (
+    Atom,
+    ClosedJaxpr,
+    Jaxpr,
+    JaxprEqn,
+    Literal,
+    Var,
+    bind_primitive,
+    get_bind_params,
+    get_closed_jaxpr_consts,
+    make_var,
+    safe_map,
+    shaped_abstractify,
+)
 
 import math
 
 # High level API
+map = safe_map
 
 
 class Environment(dict):
@@ -69,9 +76,8 @@ class ForwardProcessingRule(ProcessingRule):
         #     (known_inputs != None) and (None not in known_inputs)
         # ), "All inputs must be known for the forward pass."
         primitive = eqn.primitive
-        subfuns, bind_params = primitive.get_bind_params(eqn.params)
         # `bind` is how a primitive is called
-        outvals = primitive.bind(*subfuns, *known_inputs, **bind_params)
+        outvals = bind_primitive(primitive, *known_inputs, params=eqn.params)
         # Primitives may return multiple outputs or not
         if not eqn.primitive.multiple_results:
             outvals = [outvals]
@@ -100,17 +106,25 @@ def construct_jaxpr_graph(jaxpr: Jaxpr):
 def remove_closed_jaxpr_vars_with_suffix(closed_jaxpr, suffix="_"):
     jaxpr = closed_jaxpr.jaxpr
     new_jaxpr = remove_jaxpr_vars_with_suffix(jaxpr, suffix=suffix)
-    return ClosedJaxpr(new_jaxpr, closed_jaxpr.literals)
+    return ClosedJaxpr(new_jaxpr, get_closed_jaxpr_consts(closed_jaxpr))
 
 
 def remove_jaxpr_vars_with_suffix(jaxpr, suffix="_"):
-    return jaxpr.replace(invars=[v for v in jaxpr.invars if v.suffix != suffix])
+    if not jaxpr.invars:
+        return jaxpr
+
+    sample_var = jaxpr.invars[0]
+    if hasattr(sample_var, "suffix"):
+        invars = [v for v in jaxpr.invars if v.suffix != suffix]
+    else:
+        invars = list(jaxpr.invars)
+    return jaxpr.replace(invars=invars)
 
 
 def jaxpr_returning_const(*consts, invars=[]):
     consts, const_tree = tree_flatten(consts)
     const_avals = tuple(map(shaped_abstractify, consts))
-    const_vars = [Var(0, "_obs", c_aval) for c_aval in const_avals]
+    const_vars = [make_var("_obs", c_aval) for c_aval in const_avals]
     new_jaxpr = Jaxpr(const_vars, invars, const_vars, [])
     new_closed_jaxpr = ClosedJaxpr(new_jaxpr, consts)
     return new_closed_jaxpr, const_tree

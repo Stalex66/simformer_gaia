@@ -1,10 +1,18 @@
 import jax
-from jax.core import Jaxpr, JaxprEqn, Literal, Var, Atom
-from jax.experimental.pjit import pjit_p
-from jax.custom_derivatives import custom_jvp_call_p
-from jax._src.util import safe_map as map
 from typing import Callable, Sequence, Tuple, Sequence, Optional, Any
 from jaxtyping import Array
+
+from probjax._compat import (
+    Atom,
+    Jaxpr,
+    JaxprEqn,
+    Literal,
+    Var,
+    custom_jvp_call_p,
+    get_call_jaxpr,
+    is_jit_primitive,
+    safe_map,
+)
 
 import math
 
@@ -19,6 +27,7 @@ from probjax.core.jaxpr_propagation.utils import (
 
 # Jaxpr are usually processed in a topological order. But we need to process it in a custom order.
 # Hence this gives use a general propagation algorithm!
+map = safe_map
 
 
 def naive_cost_fn(
@@ -156,11 +165,10 @@ def propagate(
         known_invars = map(env.read, eqn.invars)
         known_outvars = map(env.read, eqn.outvars)
 
-        if not all([v is not None for v in known_invars]) and eqn.primitive is pjit_p:
-            if eqn.primitive is pjit_p:
-                closed_sub_jaxpr = eqn.params["jaxpr"]
-            else:
-                closed_sub_jaxpr = eqn.params["call_jaxpr"]
+        if not all([v is not None for v in known_invars]) and is_jit_primitive(
+            eqn.primitive
+        ):
+            closed_sub_jaxpr = get_call_jaxpr(eqn.params)
             sub_jaxpr = closed_sub_jaxpr.jaxpr
             sub_consts = closed_sub_jaxpr.consts
 

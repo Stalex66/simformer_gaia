@@ -1,10 +1,18 @@
 import jax
 
-from jax.core import Jaxpr, JaxprEqn, Literal, Var, Atom
-from jax.experimental.pjit import pjit_p
-from jax._src.util import safe_map as map
 from typing import Callable, Sequence, Tuple, Union, Optional, Any
 from jaxtyping import Array
+
+from probjax._compat import (
+    Atom,
+    Jaxpr,
+    JaxprEqn,
+    Literal,
+    Var,
+    get_call_jaxpr,
+    is_jit_primitive,
+    safe_map,
+)
 
 import math
 
@@ -17,6 +25,7 @@ from probjax.core.jaxpr_propagation.utils import (
 )
 
 # Simple base interpreter
+map = safe_map
 
 
 def interpret(
@@ -44,8 +53,8 @@ def interpret(
         known_outvars = map(env.read, eqn.outvars)
 
         # Higher level primitives i.e. jit requires recursive processing of the equation
-        if eqn.primitive is pjit_p:
-            sub_jaxpr = eqn.params["jaxpr"]
+        if is_jit_primitive(eqn.primitive):
+            sub_jaxpr = get_call_jaxpr(eqn.params)
 
             sub_invars = []
             sub_invar_vals = []

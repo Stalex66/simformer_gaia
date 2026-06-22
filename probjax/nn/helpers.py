@@ -2,13 +2,11 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 
-from typing import Callable, Any, List, Optional
 from functools import partial
-from jaxtyping import Array, PyTree
-
-import math
+from jaxtyping import Array
 
 from probjax.core.custom_primitives.custom_inverse import custom_inverse
+from probjax.nn.embeddings import GaussianFourierEmbedding, SinusoidalEmbedding
 
 
 class Flip(hk.Module):
@@ -64,57 +62,6 @@ class Rotate(hk.Module):
 
     def __call__(self, x: Array, *args) -> Array:
         return rotate(self.rotation_matrix, x)
-
-
-class SinusoidalEmbedding(hk.Module):
-    def __init__(self, output_dim: int = 128, name: str = "sinusoidal_embedding"):
-        """Sinusoidal embedding module. Mostly used to embed time.
-
-        Args:
-            output_dim (int, optional): Output dimesion. Defaults to 128.
-            name (str, optional): Name of the module. Defaults to "sinusoidal_embedding".
-        """
-        super().__init__(name=name)
-        self.output_dim = output_dim
-
-    def __call__(self, inputs):
-        half_dim = self.output_dim // 2 + 1
-        emb = jnp.log(10000) / (half_dim - 1)
-        emb = jnp.exp(jnp.arange(half_dim) * -emb)
-        emb = inputs[..., None] * emb[None, ...]
-        emb = jnp.concatenate([jnp.sin(emb), jnp.cos(emb)], -1)
-        out = jnp.squeeze(emb, axis=-2)
-        return out[..., : self.output_dim]
-
-
-class GaussianFourierEmbedding(hk.Module):
-    def __init__(
-        self,
-        output_dim: int = 128,
-        learnable=False,
-        name: str = "gaussian_fourier_embedding",
-    ):
-        """Gaussian Fourier embedding module. Mostly used to embed time.
-
-        Args:
-            output_dim (int, optional): Output dimesion. Defaults to 128.
-            name (str, optional): Name of the module. Defaults to "gaussian_fourier_embedding".
-        """
-        super().__init__(name=name)
-        self.output_dim = output_dim
-        self.learnable = learnable
-
-    def __call__(self, inputs):
-        half_dim = self.output_dim // 2 + 1
-        B = hk.get_parameter(
-            "B", [half_dim, inputs.shape[-1]], init=hk.initializers.RandomNormal()
-        )
-        if not self.learnable:
-            B = jax.lax.stop_gradient(B)
-        term1 = jnp.cos(2 * jnp.pi * jnp.dot(inputs, B.T))
-        term2 = jnp.sin(2 * jnp.pi * jnp.dot(inputs, B.T))
-        out = jnp.concatenate([term1, term2], axis=-1)
-        return out[..., : self.output_dim]
 
 
 class OneHot(hk.Module):

@@ -1,14 +1,16 @@
 from string import digits
-from IPython.display import display, SVG  # type: ignore
 import io
 import matplotlib.pyplot as plt
 import networkx as nx
 
+try:
+    from IPython.display import display, SVG  # type: ignore
+except ImportError:  # pragma: no cover - graph rendering is optional.
+    display = None
+    SVG = None
 
 import jax.numpy as jnp
-from jax.experimental.pjit import pjit_p
-
-from jax.core import Literal, Jaxpr
+from probjax._compat import Jaxpr, Literal, get_call_jaxpr, is_jit_primitive
 import re
 from typing import Callable, Any, Union, Tuple, Optional, Sequence, Dict
 from probjax.core.custom_primitives.random_variable import rv_p
@@ -133,7 +135,7 @@ def to_networkx(
     # Adding equations
     for i, eqn in enumerate(eqns):
         # Add function node
-        if level < maxlevel and eqn.primitive is pjit_p:
+        if level < maxlevel and is_jit_primitive(eqn.primitive):
             scopes += 1
             # Different naming scope
             invars = eqn.invars
@@ -154,7 +156,7 @@ def to_networkx(
                             val=n,
                         )
 
-            sub_jaxpr = eqn.params["jaxpr"].jaxpr
+            sub_jaxpr = get_call_jaxpr(eqn.params).jaxpr
 
             sub_graph = to_networkx(
                 sub_jaxpr, var_name_fn, compute_name_fn, level=level + scopes
@@ -331,6 +333,8 @@ class JaxprGraph:
         svg = io.BytesIO()
         AGraph.draw(svg, format="svg")
         svg.seek(0)
+        if display is None or SVG is None:
+            return AGraph.to_string()
         display(SVG(svg.read()))
         return ""
 

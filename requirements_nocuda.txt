@@ -1,21 +1,26 @@
-# Requires Python 3.10
+# Requires Python 3.11
 
 jupyter
 pot
 seaborn
-jaxlib==0.4.23
-jax==0.4.23
+jaxlib==0.10.0
+jax==0.10.0
 sbi==0.22.0
 tueplots
 sbibm
-numpy==1.26.3
-scipy==1.11.4
+numpy>=2.0,<3
+scipy>=1.14,<2
 matplotlib
+corner
+tarp
+wandb
+pyarrow
 dm-haiku<=0.0.11
 optax==0.2.0
 ott-jax
 networkx
 IPython
+jaxtyping
 hydra-core
 hydra-submitit-launcher
 hydra-optuna-sweeper

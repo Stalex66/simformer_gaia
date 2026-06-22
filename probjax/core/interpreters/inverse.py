@@ -2,16 +2,26 @@ import jax
 
 from jax import lax
 
-from jax.core import Primitive, Jaxpr, JaxprEqn
 import functools
 
 from typing import Any, Callable, Optional
 import numpy as np
 import jax.numpy as jnp
-from jax._src.util import safe_map
-from jax.custom_derivatives import custom_jvp_call_p
-from jax.experimental.pjit import pjit_p
 
+from probjax._compat import (
+    Jaxpr,
+    JaxprEqn,
+    Literal,
+    Primitive,
+    bind_primitive,
+    custom_jvp_call_p,
+    eval_jaxpr,
+    get_bind_params,
+    get_call_jaxpr,
+    get_closed_jaxpr_consts,
+    is_jit_primitive,
+    safe_map,
+)
 from probjax.core.jaxpr_propagation.utils import ProcessingRule
 from probjax.core.jaxpr_propagation.propagate import propagate
 from probjax.core.custom_primitives.custom_inverse import custom_inverse_call_p
@@ -19,11 +29,11 @@ from probjax.core.custom_primitives.custom_inverse import custom_inverse_call_p
 
 def integer_pow_inverse(x, **params):
     y = params.pop("y")
-    return jax.lax.pow_p.bind(x, 1 / y, **params)
+    return bind_primitive(jax.lax.pow_p, x, 1 / y, params=params)
 
 
 def logit(x, **params):
-    return jax.lax.log_p.bind(x) - jax.lax.log1p_p.bind(-x)  # type: ignore
+    return bind_primitive(jax.lax.log_p, x) - bind_primitive(jax.lax.log1p_p, -x)  # type: ignore
 
 
 _UNIVARITAE_INVERSE_REGISTRY = {
@@ -35,8 +45,9 @@ _UNIVARITAE_INVERSE_REGISTRY = {
     jax.lax.acosh_p: jax.lax.cosh_p,
     jax.lax.exp_p: jax.lax.log_p,
     jax.lax.log_p: jax.lax.exp_p,
-    jax.lax.sqrt_p: lambda x, **params: jax.lax.pow_p.bind(x, 2.0, **params),
-    jax.lax.rsqrt_p: lambda x, **params: 1.0 / jax.lax.pow_p.bind(x, 2.0, **params),
+    jax.lax.exp2_p: lambda x, **params: bind_primitive(jax.lax.log_p, x) / jnp.log(2.0),
+    jax.lax.sqrt_p: lambda x, **params: bind_primitive(jax.lax.pow_p, x, 2.0, params=params),
+    jax.lax.rsqrt_p: lambda x, **params: 1.0 / bind_primitive(jax.lax.pow_p, x, 2.0, params=params),
     jax.lax.neg_p: jax.lax.neg_p,
     jax.lax.log1p_p: jax.lax.expm1_p,
     jax.lax.expm1_p: jax.lax.log1p_p,
@@ -59,27 +70,27 @@ _BIVARIATE_INVERSE_REGISTRY = {
     ),  # a * b = c -> a = c / b -> b = c / a
     jax.lax.div_p: (
         jax.lax.mul_p,
-        lambda x, y, **params: jax.lax.div_p.bind(y, x, **params),
+        lambda x, y, **params: bind_primitive(jax.lax.div_p, y, x, params=params),
     ),  # a / b = c -> a = c * b -> b = a / c
     jax.lax.add_p: (
         jax.lax.sub_p,
         jax.lax.sub_p,
     ),  # a + b = c -> a = c - b -> b = c - a
     jax.lax.sub_p: (
-        jax.lax.add_p.bind,
-        lambda x, y, **params: jax.lax.sub_p.bind(y, x, **params),
+        jax.lax.add_p,
+        lambda x, y, **params: bind_primitive(jax.lax.sub_p, y, x, params=params),
     ),  # a - b = c -> a = c + b -> b = a - c
     jax.lax.pow_p: (
-        lambda x, y, **params: jax.lax.pow_p.bind(
-            x, 1.0 / y, **params
+        lambda x, y, **params: bind_primitive(
+            jax.lax.pow_p, x, 1.0 / y, params=params
         ),  # a^b = c -> a = c^(1/b) -> b = log_c(a) = log(a)/log(c)
-        lambda x, y, **params: jax.lax.log_p.bind(x) / jax.lax.log_p.bind(y),  # type: ignore
+        lambda x, y, **params: bind_primitive(jax.lax.log_p, x) / bind_primitive(jax.lax.log_p, y),  # type: ignore
     ),
     jax.lax.pow_p: (
-        lambda x, y, **params: jax.lax.pow_p.bind(
-            x, 1.0 / y, **params
+        lambda x, y, **params: bind_primitive(
+            jax.lax.pow_p, x, 1.0 / y, params=params
         ),  # a^b = c -> a = c^(1/b) -> b = log_c(a) = log(a)/log(c)
-        lambda x, y, **params: jax.lax.log_p.bind(x) / jax.lax.log_p.bind(y),  # type: ignore
+        lambda x, y, **params: bind_primitive(jax.lax.log_p, x) / bind_primitive(jax.lax.log_p, y),  # type: ignore
     ),
 }
 
@@ -124,6 +135,13 @@ def invert_concat(eqn, known_invars, known_outvars):
     return eqn.invars, in_vars
 
 
+@register_inverse_rule(jax.lax.split_p)
+def invert_split(eqn, known_invars, known_outvars):
+    axis = eqn.params["axis"]
+    merged = jnp.concatenate(known_outvars, axis=axis)
+    return [eqn.invars[0]], [merged]
+
+
 @register_inverse_rule(jax.lax.squeeze_p)
 def invert_squeeze(eqn, known_invars, known_outvars):
     in_shape = eqn.invars[0].aval.shape
@@ -140,7 +158,7 @@ def invert_broadcast_in_dim(eqn, known_invars, known_outvars):
 
 @register_inverse_rule(jax.lax.rev_p)
 def invert_rev(eqn, known_invars, known_outvars):
-    return eqn.invars, [eqn.primitive.bind(*known_outvars, **eqn.params)]
+    return eqn.invars, [bind_primitive(eqn.primitive, *known_outvars, params=eqn.params)]
 
 
 @register_inverse_rule(jax.lax.gather_p)
@@ -158,7 +176,7 @@ def invert_gather(eqn, known_invars, known_outvars):
 
     primitive = eqn.primitive
     params = eqn.params
-    subfuns, bind_params = primitive.get_bind_params(params)
+    subfuns, bind_params = get_bind_params(primitive, params)
 
     # TODO CHECH THIS!
     gather_numdim = bind_params["dimension_numbers"]
@@ -241,9 +259,9 @@ def invert_reshape(eqn, _, known_outvars):
     in_aval = eqn.invars[0].aval
     primitive = eqn.primitive
     params = eqn.params
-    subfuns, bind_params = primitive.get_bind_params(params)
+    _, bind_params = get_bind_params(primitive, params)
     bind_params["new_sizes"] = in_aval.shape
-    return [eqn.invars[0]], [primitive.bind(out, *subfuns, **bind_params)]
+    return [eqn.invars[0]], [bind_primitive(primitive, out, params=bind_params)]
 
 
 @register_inverse_rule(jax.lax.convert_element_type_p)
@@ -252,9 +270,9 @@ def invert_convert_element_type(eqn, known_invars, known_outvars):
     in_aval = eqn.invars[0].aval
     primitive = eqn.primitive
     params = eqn.params
-    subfuns, bind_params = primitive.get_bind_params(params)
+    _, bind_params = get_bind_params(primitive, params)
     bind_params["new_dtype"] = in_aval.dtype
-    return [eqn.invars[0]], [primitive.bind(out, *subfuns, **bind_params)]
+    return [eqn.invars[0]], [bind_primitive(primitive, out, params=bind_params)]
 
 
 @register_inverse_rule(jax.lax.slice_p)
@@ -346,7 +364,7 @@ def inverse_cost_fn(eqn, known_invars, known_outvars):
     if eqn.primitive is jax.lax.gather_p or eqn.primitive is jax.lax.slice_p:
         # Block gather till necessary!
         return 1.0
-    elif eqn.primitive is pjit_p and all(known_outvars):
+    elif is_jit_primitive(eqn.primitive) and all(known_outvars):
         # Pjit is a special case
         return 1.5
     elif all(known_invars) and not any(known_outvars):
@@ -414,8 +432,6 @@ class InverseProcessingRule(ProcessingRule):
         is_known_invars = safe_map(lambda x: x is not None, known_invars)
         is_known_outvars = safe_map(lambda x: x is not None, known_outvars)
 
-        print(eqn.primitive, is_known_invars, is_known_outvars)
-
         if eqn.primitive is custom_inverse_call_p and all(is_known_outvars):
             return self._default_custom_inverse_call_apply(
                 eqn, known_invars, known_outvars
@@ -428,7 +444,7 @@ class InverseProcessingRule(ProcessingRule):
             )
         elif (
             not all(is_known_invars)
-            and eqn.primitive is jax.experimental.pjit.pjit_p
+            and is_jit_primitive(eqn.primitive)
             #      or eqn.primitive is custom_jvp_call_p
         ):
             return None
@@ -452,8 +468,7 @@ class InverseProcessingRule(ProcessingRule):
 
         inv_primitive = _UNIVARITAE_INVERSE_REGISTRY[primitive]
         if isinstance(inv_primitive, Primitive):
-            subfuns, bind_params = inv_primitive.get_bind_params(eqn.params)
-            invars = inv_primitive.bind(*subfuns, *known_outvars, **bind_params)
+            invars = bind_primitive(inv_primitive, *known_outvars, params=eqn.params)
         else:
             invars = inv_primitive(*known_outvars, **eqn.params)
 
@@ -479,8 +494,7 @@ class InverseProcessingRule(ProcessingRule):
         inv_primitive = left_inverse_fn if left_inverse else right_inverse_fn
 
         if isinstance(inv_primitive, Primitive):
-            subfuns, bind_params = inv_primitive.get_bind_params(eqn.params)
-            missing_invar = inv_primitive.bind(*subfuns, input1, input2, **bind_params)
+            missing_invar = bind_primitive(inv_primitive, input1, input2, params=eqn.params)
         else:
             missing_invar = inv_primitive(input1, input2, **eqn.params)
 
@@ -501,8 +515,7 @@ class InverseProcessingRule(ProcessingRule):
 
     def _default_forward_processing(self, eqn, known_invars, known_outvars):
         primitive = eqn.primitive
-        subfuns, bind_params = primitive.get_bind_params(eqn.params)
-        outvals = primitive.bind(*subfuns, *known_invars, **bind_params)
+        outvals = bind_primitive(primitive, *known_invars, params=eqn.params)
         if not eqn.primitive.multiple_results:
             outvals = [outvals]
         return eqn.outvars, outvals  # type: ignore
@@ -510,9 +523,9 @@ class InverseProcessingRule(ProcessingRule):
     def _default_custom_inverse_call_apply(self, eqn, known_invars, known_outvars):
         inverse_jaxpr = eqn.params["inverse_jaxpr"]
         jaxpr = inverse_jaxpr.jaxpr
-        consts = inverse_jaxpr.literals
+        consts = get_closed_jaxpr_consts(inverse_jaxpr)
         inputs = [v if v is not None else known_outvars[0] for v in known_invars]
-        out = jax.core.eval_jaxpr(
+        out = eval_jaxpr(
             jaxpr,
             consts,
             *inputs,
@@ -526,6 +539,9 @@ class InverseProcessingRule(ProcessingRule):
 
 class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
     log_dets = {}
+
+    def __init__(self):
+        self.log_dets = {}
 
     def __call__(self, eqn, known_invars, known_outvars):
         # print(self.log_dets)
@@ -543,7 +559,7 @@ class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
         ):
             return self._default_custom_rule_apply(eqn, known_invars, known_outvars)
         elif (
-            not all(is_known_invars) and eqn.primitive is jax.experimental.pjit.pjit_p
+            not all(is_known_invars) and is_jit_primitive(eqn.primitive)
         ):  # or eqn.primitive is custom_jvp_call_p:
             return self._default_pjit(eqn, known_invars, known_outvars)
 
@@ -565,8 +581,7 @@ class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
         if isinstance(inv_primitive, Primitive):
 
             def f(*args):
-                subfuns, bind_params = inv_primitive.get_bind_params(eqn.params)
-                invars = inv_primitive.bind(*subfuns, *args, **bind_params)
+                invars = bind_primitive(inv_primitive, *args, params=eqn.params)
 
                 return jnp.sum(invars)
 
@@ -609,8 +624,7 @@ class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
         if isinstance(inv_primitive, Primitive):
 
             def f(*args):
-                subfuns, bind_params = inv_primitive.get_bind_params(eqn.params)
-                invars = inv_primitive.bind(*subfuns, *args, **bind_params)
+                invars = bind_primitive(inv_primitive, *args, params=eqn.params)
 
                 return invars
 
@@ -631,10 +645,7 @@ class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
             return [eqn.invars[1]], [invars]
 
     def _default_pjit(self, eqn, known_invars, outvars):
-        if "jaxpr" in eqn.params:
-            jaxpr = eqn.params["jaxpr"]
-        else:
-            jaxpr = eqn.params["call_jaxpr"]
+        jaxpr = get_call_jaxpr(eqn.params)
 
         sub_invars = jaxpr.jaxpr.invars
         sub_outvars = jaxpr.jaxpr.outvars
@@ -646,19 +657,19 @@ class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
         # print(vars)
         for v_sub, v in zip(subvars, vars):
             if v_sub in self.log_dets:
-                if not isinstance(v, jax.core.Literal):
+                if not isinstance(v, Literal):
                     self.log_dets[v] = self.log_dets[v_sub]
 
         log_det_previous = sum(
             [
                 self.log_dets.get(v, 0.0)
                 for v in eqn.outvars
-                if not isinstance(v, jax.core.Literal)
+                if not isinstance(v, Literal)
             ]
         )
 
         for v in eqn.invars:
-            if not isinstance(v, jax.core.Literal):
+            if not isinstance(v, Literal):
                 self.log_dets[v] = log_det_previous
 
         # Pass logdet to outer scope
@@ -681,9 +692,9 @@ class InverseAndLogAbsDetProcessingRule(InverseProcessingRule):
     def _default_custom_inverse_call_apply(self, eqn, known_invars, known_outvars):
         inverse_jaxpr = eqn.params["inverse_jaxpr"]
         jaxpr = inverse_jaxpr.jaxpr
-        consts = inverse_jaxpr.literals
+        consts = get_closed_jaxpr_consts(inverse_jaxpr)
         inputs = [v if v is not None else known_outvars[0] for v in known_invars]
-        out = jax.core.eval_jaxpr(
+        out = eval_jaxpr(
             jaxpr,
             consts,
             *inputs,
