@@ -25,6 +25,7 @@
         "lr_warmup_steps": 500,
         "lr_decay_steps": 0,
         "lr_end_fraction": 0.05,
+        "ema_decay": 0.999,
         "validation_fraction": 0.1,
         "validation_steps": 5,
         "validation_batch_size": 0,

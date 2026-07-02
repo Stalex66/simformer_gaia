@@ -27,6 +27,7 @@ class TrainScoreModel:
             lr_warmup_steps=500,
             lr_decay_steps=0,
             lr_end_fraction=0.05,
+            ema_decay=0.999,
             planned_train_steps=100_000,
             validation_fraction=0.1,
             validation_steps=5,
@@ -89,6 +90,9 @@ class TrainScoreModel:
         self.lr_warmup_steps = int(lr_warmup_steps)
         self.lr_decay_steps = int(lr_decay_steps)
         self.lr_end_fraction = float(lr_end_fraction)
+        self.ema_decay = float(ema_decay)
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError("ema_decay must be in [0, 1).")
         # This part is training the transformer model until a good result is reached which does not improve for some iterations
         # Assuming optax optimizer, params, and loss_fn are already defined
         self.params = params
@@ -132,6 +136,14 @@ class TrainScoreModel:
             raise ValueError("stratified_batch_mask must have one entry per training row.")
         if self.stratified_batching and self.stratified_batch_mask is None:
             raise ValueError("stratified_batching requires stratified_batch_mask.")
+
+    @staticmethod
+    def update_ema_params(ema_params: PyTree, params: PyTree, decay: float) -> PyTree:
+        return jax.tree_util.tree_map(
+            lambda ema_value, value: decay * ema_value + (1.0 - decay) * value,
+            ema_params,
+            params,
+        )
 
     @property
     def best_checkpoint_path(self):
@@ -806,6 +818,11 @@ class TrainScoreModel:
         replicated_opt_state = jax.tree_util.tree_map(
             lambda x: jnp.array([x] * n_devices), self.opt_state
         )
+        replicated_ema_params = (
+            jax.tree_util.tree_map(lambda x: x.copy(), replicated_params)
+            if self.ema_decay > 0.0
+            else None
+        )
         # Initialize variables for early stopping
         best_loss = float('inf')
         no_improvement_counter = 0
@@ -837,12 +854,19 @@ class TrainScoreModel:
                     batch_node_features,
                     batch_global_features,
                 )
+                if replicated_ema_params is not None:
+                    replicated_ema_params = self.update_ema_params(
+                        replicated_ema_params,
+                        replicated_params,
+                        self.ema_decay,
+                    )
                 # jax.debug.print("loss {}",loss)
                 # Average loss for this step and accumulate for epoch
                 epoch_loss += loss[0]/self.inner_train_loop_size
                 # n_loops += 1
             # epoch_loss /= n_loops
-            current_params = jax.tree_util.tree_map(lambda x: x[0], replicated_params)
+            eval_params = replicated_ema_params if replicated_ema_params is not None else replicated_params
+            current_params = jax.tree_util.tree_map(lambda x: x[0], eval_params)
             key, validation_key = jrandom.split(key)
             validation_loss = self.validation_loss(current_params, validation_key)
             epoch_loss_value = float(epoch_loss)
@@ -864,6 +888,7 @@ class TrainScoreModel:
                     "train/lr": current_lr,
                     "train/step": current_step,
                     "best/loss": min(best_loss, metric_loss),
+                    "train/ema_decay": self.ema_decay,
                 }
                 if validation_loss_value is not None:
                     log_payload["validation/loss"] = validation_loss_value
@@ -873,7 +898,7 @@ class TrainScoreModel:
                 best_loss = metric_loss
                 no_improvement_counter = 0
                 best_params = jax.tree_util.tree_map(
-                    lambda x: x.copy(), replicated_params
+                    lambda x: x.copy(), eval_params
                 )
                 # ---- Model checkpointing ----
                 if isinstance(self.model_check_point_dir, str):
@@ -938,6 +963,11 @@ class TrainScoreModel:
         replicated_opt_state = jax.tree_util.tree_map(
             lambda x: jnp.array([x] * n_devices), self.opt_state
         )
+        replicated_ema_params = (
+            jax.tree_util.tree_map(lambda x: x.copy(), replicated_params)
+            if self.ema_decay > 0.0
+            else None
+        )
         best_loss = float("inf")
         no_improvement_counter = 0
         best_params = None
@@ -970,6 +1000,12 @@ class TrainScoreModel:
                     batch_node_features,
                     batch_global_features,
                 )
+                if replicated_ema_params is not None:
+                    replicated_ema_params = self.update_ema_params(
+                        replicated_ema_params,
+                        replicated_params,
+                        self.ema_decay,
+                    )
                 loss_value = float(loss[0])
                 epoch_loss += loss_value
                 epoch_steps += 1
@@ -984,7 +1020,8 @@ class TrainScoreModel:
             if epoch_steps == 0:
                 raise ValueError("Streaming batch iterator did not yield any batches.")
 
-            current_params = jax.tree_util.tree_map(lambda x: x[0], replicated_params)
+            eval_params = replicated_ema_params if replicated_ema_params is not None else replicated_params
+            current_params = jax.tree_util.tree_map(lambda x: x[0], eval_params)
             key, validation_key = jrandom.split(key)
             validation_loss = self.validation_loss(current_params, validation_key)
             epoch_loss_value = epoch_loss / epoch_steps
@@ -1010,6 +1047,7 @@ class TrainScoreModel:
                     "train/step": global_step,
                     "train/epoch_steps": epoch_steps,
                     "best/loss": min(best_loss, metric_loss),
+                    "train/ema_decay": self.ema_decay,
                 }
                 if validation_loss_value is not None:
                     log_payload["validation/loss"] = validation_loss_value
@@ -1018,7 +1056,7 @@ class TrainScoreModel:
             if metric_loss < best_loss:
                 best_loss = metric_loss
                 no_improvement_counter = 0
-                best_params = jax.tree_util.tree_map(lambda x: x.copy(), replicated_params)
+                best_params = jax.tree_util.tree_map(lambda x: x.copy(), eval_params)
                 if isinstance(self.model_check_point_dir, str):
                     best_params_current = jax.tree_util.tree_map(lambda x: x[0], best_params)
                     best_path = self.save_best_model(best_params_current)

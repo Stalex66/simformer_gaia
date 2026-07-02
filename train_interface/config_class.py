@@ -61,6 +61,8 @@ class TrainingConfig:
             the trainer uses epochs * inner_train_loop_size.
         lr_end_fraction: Final cosine learning rate as a fraction of the peak
             learning rate.
+        ema_decay: Exponential moving average decay for model parameters. Set
+            to 0 to disable EMA checkpointing/evaluation.
         validation_fraction: Fraction of samples held out for validation.
         validation_steps: Number of stochastic validation batches per epoch.
         validation_batch_size: Validation batch size. If <= 0, uses training
@@ -102,6 +104,7 @@ class TrainingConfig:
     lr_warmup_steps: int = 500
     lr_decay_steps: int = 0
     lr_end_fraction: float = 0.05
+    ema_decay: float = 0.999
     validation_fraction: float = 0.1
     validation_steps: int = 5
     validation_batch_size: int = 0

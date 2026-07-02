@@ -596,6 +596,7 @@ class SimformerExperiment:
             lr_warmup_steps=self.config.training.lr_warmup_steps,
             lr_decay_steps=self.config.training.lr_decay_steps,
             lr_end_fraction=self.config.training.lr_end_fraction,
+            ema_decay=self.config.training.ema_decay,
             planned_train_steps=max(1, int(self.config.training.epochs) * int(self.inner_train_loop_size)),
             validation_fraction=self.config.training.validation_fraction,
             validation_steps=self.config.training.validation_steps,
