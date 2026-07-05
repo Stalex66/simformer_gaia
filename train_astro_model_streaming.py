@@ -70,6 +70,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stats-json", default=None, help="Defaults to <checkpoint-dir>/astro_streaming_stats.json.")
     parser.add_argument("--recompute-stats", action="store_true")
     parser.add_argument("--stats-only", action="store_true")
+    parser.add_argument(
+        "--resume-from",
+        default=None,
+        help="Optional parameter checkpoint to warm-start from. Use 'best' for <checkpoint-dir>/best_model.pkl.",
+    )
     parser.add_argument("--theta-columns", default=None)
     parser.add_argument("--observable-columns", default=None)
     parser.add_argument("--no-derived-observables", action="store_true")
@@ -159,6 +164,20 @@ def _configure_wandb(config: ExperimentConfig, args: argparse.Namespace) -> None
         config.training.wandb_mode = args.wandb_mode
 
 
+def _resolve_resume_path(value: str | None, checkpoint_dir: Path, config: ExperimentConfig) -> Path | None:
+    if value is None or str(value).strip().lower() in {"", "none", "null"}:
+        return None
+    if str(value).strip().lower() == "best":
+        candidate = checkpoint_dir / config.training.best_model_filename
+    else:
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = (Path.cwd() / candidate).resolve()
+    if not candidate.exists():
+        raise FileNotFoundError(f"Resume checkpoint does not exist: {candidate}")
+    return candidate
+
+
 def _bundle_with_stats(args: argparse.Namespace, stats: dict[str, Any], *, max_rows: int, scan_rows: int | None, seed: int):
     return build_astro_data_bundle(
         args.parquet_path,
@@ -238,6 +257,11 @@ def main() -> None:
         inner_train_loop_size=args.inner_train_loop_size,
         early_stopping_patience=args.early_stopping_patience,
     )
+    resume_path = _resolve_resume_path(args.resume_from, checkpoint_dir, config)
+    if resume_path is not None:
+        experiment.load_best_model(str(resume_path))
+        print(f"Warm-started parameters from: {resume_path}")
+
     experiment.model.validation_data = validation_bundle.training_data
     experiment.model.validation_node_features = validation_bundle.node_features
     experiment.model.validation_global_features = validation_bundle.global_features
@@ -270,6 +294,8 @@ def main() -> None:
             "include_detection_global_features": not args.no_detection_global_features,
             "normalize_global_features": not args.no_global_normalization,
             "stream_batch_rows": args.stream_batch_rows,
+            "resume_from": None if resume_path is None else str(resume_path),
+            "resume_mode": None if resume_path is None else "params_only",
             "age_stratified_batches": args.age_stratified_batches,
             "stratified_young_fraction": stratified_young_fraction,
             "min_young_per_batch": args.min_young_per_batch,
