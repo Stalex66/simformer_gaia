@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--test-rows", type=int, default=2048)
     parser.add_argument("--test-scan-rows", type=int, default=200_000)
     parser.add_argument("--test-seed", type=int, default=1005)
+    parser.add_argument(
+        "--test-source",
+        choices=["draw", "validation"],
+        default="draw",
+        help=(
+            "Use a fresh parquet draw or reconstruct the exact validation subset excluded "
+            "by train_astro_model_streaming.py."
+        ),
+    )
     parser.add_argument("--sample-time-steps", type=int, default=256)
     parser.add_argument("--condition-subset-probability", type=float, default=1.0)
     parser.add_argument(
@@ -53,6 +63,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tarp-samples", type=int, default=128)
     parser.add_argument("--tarp-alpha-bins", type=int, default=0)
     parser.add_argument("--tarp-bootstrap", type=int, default=32)
+    parser.add_argument(
+        "--young-probability-cases",
+        type=int,
+        default=0,
+        help="Number of unselected test cases used to calibrate P(logAge <= threshold); 0 disables it.",
+    )
+    parser.add_argument("--young-probability-samples", type=int, default=128)
+    parser.add_argument("--young-probability-bins", type=int, default=10)
+    parser.add_argument("--young-probability-progress-every", type=int, default=25)
     parser.add_argument("--young-logage-max", type=float, default=DEFAULT_YOUNG_LOGAGE_MAX)
     parser.add_argument("--eval-seed", type=int, default=900)
     return parser.parse_args()
@@ -213,6 +232,59 @@ def build_test_bundle_from_setup(
         means=means,
         stds=stds,
     )
+
+
+def build_streaming_validation_bundle_from_setup(setup: dict[str, Any]) -> ExperimentDataBundle:
+    metadata = setup.get("validation_metadata")
+    if not metadata or not metadata.get("global_row_indices"):
+        raise ValueError(
+            "The setup JSON does not contain saved streaming validation row IDs. "
+            "Use --test-source draw with a genuinely independent parquet, or evaluate a checkpoint "
+            "whose astro_training_setup.json contains validation_metadata.global_row_indices."
+        )
+
+    means, stds = _normalization_from_setup(setup)
+    global_feature_stats, uncertainty_stats = _astro_feature_stats_from_setup(setup)
+    bundle = build_astro_data_bundle(
+        metadata["source_path"],
+        theta_columns=metadata.get("theta_columns"),
+        observable_columns=_base_observable_columns(metadata),
+        max_rows=metadata.get("max_rows", metadata.get("rows_loaded")),
+        scan_rows=metadata.get("scan_rows"),
+        batch_rows=metadata.get("batch_rows", 65_536),
+        seed=metadata.get("seed", 10_005),
+        randomize_scan_rows=metadata.get("randomize_scan_rows", True),
+        include_derived_observables=metadata.get("include_derived_observables", True),
+        dust_column=metadata.get("dust_column", "Av_2d_infinity"),
+        include_detection_global_features=metadata.get("include_detection_global_features", True),
+        normalize_global_features=metadata.get("normalize_global_features", True),
+        global_feature_stats=global_feature_stats,
+        uncertainty_stats=uncertainty_stats,
+        target_young_fraction=metadata.get("sampling_stats", {}).get("target_young_fraction"),
+        young_logage_max=metadata.get("sampling_stats", {}).get(
+            "young_logage_max", DEFAULT_YOUNG_LOGAGE_MAX
+        ),
+        include_global_row_indices=True,
+        normalize_values=True,
+        means=means,
+        stds=stds,
+    )
+    expected = np.asarray(metadata["global_row_indices"], dtype=np.int64)
+    actual = np.asarray(bundle.metadata["global_row_indices"], dtype=np.int64)
+    if not np.array_equal(actual, expected):
+        raise ValueError(
+            "Reconstructed validation rows do not match the row IDs saved during streaming training. "
+            "Check that the parquet file and setup JSON are the original training artifacts."
+        )
+    return bundle
+
+
+def training_young_fraction_from_setup(setup: dict[str, Any]) -> float | None:
+    if "streaming_stats" in setup:
+        value = setup["streaming_stats"].get("young_fraction")
+    else:
+        value = setup.get("data_metadata", {}).get("sampling_stats", {}).get("loaded_young_fraction")
+    return None if value is None else float(value)
 
 
 def node_metadata(data_bundle: ExperimentDataBundle) -> tuple[list[str], np.ndarray, np.ndarray, int]:
@@ -495,6 +567,387 @@ def posterior_mean_diagnostic(
     }
 
 
+def binary_calibration_metrics(
+    probabilities: np.ndarray,
+    labels: np.ndarray,
+    *,
+    num_bins: int,
+) -> dict[str, Any]:
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.bool_)
+    if probabilities.ndim != 1 or labels.ndim != 1 or probabilities.size != labels.size:
+        raise ValueError("probabilities and labels must be one-dimensional arrays of equal length.")
+    if probabilities.size == 0:
+        raise ValueError("At least one probability is required.")
+    if int(num_bins) <= 0:
+        raise ValueError("num_bins must be positive.")
+    if not np.all(np.isfinite(probabilities)):
+        raise ValueError("probabilities must be finite.")
+    if np.any((probabilities < 0.0) | (probabilities > 1.0)):
+        raise ValueError("probabilities must lie in [0, 1].")
+
+    order = np.argsort(probabilities, kind="mergesort")
+    groups = np.array_split(order, min(int(num_bins), probabilities.size))
+    bins = []
+    expected_calibration_error = 0.0
+    for group in groups:
+        group_probabilities = probabilities[group]
+        group_labels = labels[group]
+        mean_probability = float(group_probabilities.mean())
+        observed_fraction = float(group_labels.mean())
+        count = int(group.size)
+        standard_error = float(
+            np.sqrt(observed_fraction * (1.0 - observed_fraction) / max(1, count))
+        )
+        confidence_z = 1.959963984540054
+        confidence_denominator = 1.0 + confidence_z**2 / count
+        confidence_center = (
+            observed_fraction + confidence_z**2 / (2.0 * count)
+        ) / confidence_denominator
+        confidence_half_width = confidence_z / confidence_denominator * np.sqrt(
+            observed_fraction * (1.0 - observed_fraction) / count
+            + confidence_z**2 / (4.0 * count**2)
+        )
+        expected_calibration_error += count / probabilities.size * abs(
+            mean_probability - observed_fraction
+        )
+        bins.append(
+            {
+                "count": count,
+                "probability_min": float(group_probabilities.min()),
+                "probability_max": float(group_probabilities.max()),
+                "mean_probability": mean_probability,
+                "observed_young_fraction": observed_fraction,
+                "observed_young_standard_error": standard_error,
+                "observed_young_lower_95pct": float(
+                    max(0.0, confidence_center - confidence_half_width)
+                ),
+                "observed_young_upper_95pct": float(
+                    min(1.0, confidence_center + confidence_half_width)
+                ),
+            }
+        )
+
+    clipped = np.clip(probabilities, 1e-7, 1.0 - 1e-7)
+    float_labels = labels.astype(np.float64)
+    observed_fraction = float(float_labels.mean())
+    mean_probability = float(probabilities.mean())
+    return {
+        "case_count": int(probabilities.size),
+        "young_count": int(labels.sum()),
+        "observed_young_fraction": observed_fraction,
+        "mean_predicted_young_probability": mean_probability,
+        "mean_probability_minus_observed_fraction": mean_probability - observed_fraction,
+        "brier_score": float(np.mean(np.square(probabilities - float_labels))),
+        "log_loss": float(
+            -np.mean(float_labels * np.log(clipped) + (1.0 - float_labels) * np.log(1.0 - clipped))
+        ),
+        "expected_calibration_error": float(expected_calibration_error),
+        "bin_strategy": "equal_count",
+        "bins": bins,
+    }
+
+
+def binary_precision_recall_curve(
+    probabilities: np.ndarray,
+    labels: np.ndarray,
+) -> dict[str, Any]:
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.bool_)
+    if probabilities.ndim != 1 or labels.ndim != 1 or probabilities.size != labels.size:
+        raise ValueError("probabilities and labels must be one-dimensional arrays of equal length.")
+    if probabilities.size == 0:
+        raise ValueError("At least one probability is required.")
+    if not np.all(np.isfinite(probabilities)):
+        raise ValueError("probabilities must be finite.")
+    if np.any((probabilities < 0.0) | (probabilities > 1.0)):
+        raise ValueError("probabilities must lie in [0, 1].")
+
+    positive_count = int(labels.sum())
+    if positive_count == 0:
+        return {
+            "positive_count": 0,
+            "average_precision": None,
+            "thresholds": [],
+            "precision": [],
+            "recall": [],
+        }
+
+    order = np.argsort(-probabilities, kind="mergesort")
+    sorted_probabilities = probabilities[order]
+    sorted_labels = labels[order]
+    true_positives = np.cumsum(sorted_labels, dtype=np.int64)
+    false_positives = np.cumsum(~sorted_labels, dtype=np.int64)
+    distinct_ends = np.flatnonzero(np.r_[np.diff(sorted_probabilities) != 0, True])
+    true_positives = true_positives[distinct_ends]
+    false_positives = false_positives[distinct_ends]
+    thresholds = sorted_probabilities[distinct_ends]
+    precision = true_positives / np.maximum(1, true_positives + false_positives)
+    recall = true_positives / positive_count
+    recall_increments = np.diff(np.r_[0.0, recall])
+    average_precision = float(np.sum(recall_increments * precision))
+    return {
+        "positive_count": positive_count,
+        "average_precision": average_precision,
+        "thresholds": thresholds,
+        "precision": precision,
+        "recall": recall,
+    }
+
+
+def plot_young_probability_reliability(
+    output_dir: Path,
+    *,
+    calibration: dict[str, Any],
+) -> Path:
+    bins = calibration["bins"]
+    mean_probability = np.asarray([item["mean_probability"] for item in bins])
+    observed_fraction = np.asarray([item["observed_young_fraction"] for item in bins])
+    lower = np.asarray([item["observed_young_lower_95pct"] for item in bins])
+    upper = np.asarray([item["observed_young_upper_95pct"] for item in bins])
+
+    fig, ax = plt.subplots(figsize=(6.6, 5.2))
+    ax.plot([0.0, 1.0], [0.0, 1.0], color="black", linestyle="--", linewidth=1.5, label="ideal")
+    ax.errorbar(
+        mean_probability,
+        observed_fraction,
+        yerr=np.vstack((observed_fraction - lower, upper - observed_fraction)),
+        color=POSTERIOR_SAMPLE_COLOR,
+        marker="o",
+        linewidth=1.8,
+        capsize=3,
+        label="posterior",
+    )
+    ax.axhline(
+        calibration["observed_young_fraction"],
+        color="steelblue",
+        linestyle=":",
+        linewidth=1.5,
+        label="holdout young fraction",
+    )
+    axis_max = min(
+        1.0,
+        max(
+            0.05,
+            1.1
+            * float(
+                max(
+                    mean_probability.max(),
+                    upper.max(),
+                    calibration["observed_young_fraction"],
+                )
+            ),
+        ),
+    )
+    ax.set_xlim(0.0, axis_max)
+    ax.set_ylim(0.0, axis_max)
+    ax.set_xlabel("Mean predicted P(young | x)")
+    ax.set_ylabel("Observed young fraction")
+    ax.set_title("Young-star posterior probability calibration")
+    ax.grid(alpha=0.25)
+    ax.legend(loc="best")
+    fig.tight_layout()
+    path = output_dir / "young_probability_reliability.png"
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def plot_young_probability_precision_recall(
+    output_dir: Path,
+    *,
+    precision_recall: dict[str, Any],
+    observed_young_fraction: float,
+) -> Path | None:
+    if precision_recall["positive_count"] == 0:
+        return None
+    precision = np.asarray(precision_recall["precision"], dtype=np.float64)
+    recall = np.asarray(precision_recall["recall"], dtype=np.float64)
+    fig, ax = plt.subplots(figsize=(6.6, 5.2))
+    ax.step(
+        np.r_[0.0, recall],
+        np.r_[1.0, precision],
+        where="post",
+        color=POSTERIOR_SAMPLE_COLOR,
+        linewidth=2.0,
+        label=f"AP={precision_recall['average_precision']:.3f}",
+    )
+    ax.axhline(
+        observed_young_fraction,
+        color="steelblue",
+        linestyle=":",
+        linewidth=1.5,
+        label="prevalence baseline",
+    )
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_xlabel("Recall")
+    ax.set_ylabel("Precision")
+    ax.set_title("Young-star posterior probability precision-recall")
+    ax.grid(alpha=0.25)
+    ax.legend(loc="best")
+    fig.tight_layout()
+    path = output_dir / "young_probability_precision_recall.png"
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def young_probability_calibration_diagnostic(
+    experiment: SimformerExperiment,
+    data_bundle: ExperimentDataBundle,
+    output_dir: Path,
+    *,
+    case_indices: np.ndarray,
+    num_samples: int,
+    num_bins: int,
+    young_logage_max: float,
+    subset_probability: float,
+    training_young_fraction: float | None,
+    progress_every: int,
+    seed: int,
+) -> dict[str, Any]:
+    if case_indices.size == 0:
+        return {"case_count": 0, "skipped": True}
+    if int(num_samples) <= 0:
+        raise ValueError("young_probability_samples must be positive.")
+
+    node_labels = list(data_bundle.metadata["node_labels"])
+    if "logAge" not in node_labels:
+        raise ValueError("The astro bundle has no logAge node.")
+    logage_idx = node_labels.index("logAge")
+    global_row_indices = data_bundle.metadata.get("global_row_indices")
+    rng = np.random.default_rng(seed)
+    records = []
+    for offset, case_index in enumerate(case_indices):
+        condition_node_ids = get_condition_node_ids(data_bundle, int(case_index))
+        condition_node_ids = subset_condition_node_ids(
+            condition_node_ids,
+            rng=rng,
+            subset_probability=subset_probability,
+        )
+        samples = sample_case(
+            experiment,
+            data_bundle,
+            key=jrandom.PRNGKey(seed + 40_000 + offset),
+            case_index=int(case_index),
+            num_samples=int(num_samples),
+            condition_node_ids=condition_node_ids,
+        )
+        posterior_logage = np.asarray(samples[:, logage_idx], dtype=np.float64)
+        true_logage = float(data_bundle.raw_data[int(case_index), logage_idx, 0])
+        young_sample_count = int(np.sum(posterior_logage <= young_logage_max))
+        young_probability = float(young_sample_count / int(num_samples))
+        smoothed_probability = float((young_sample_count + 0.5) / (int(num_samples) + 1.0))
+        odds_ratio = None
+        if training_young_fraction is not None and 0.0 < training_young_fraction < 1.0:
+            posterior_odds = smoothed_probability / (1.0 - smoothed_probability)
+            prior_odds = training_young_fraction / (1.0 - training_young_fraction)
+            odds_ratio = float(posterior_odds / prior_odds)
+        records.append(
+            {
+                "case_index": int(case_index),
+                "global_row_index": (
+                    None if global_row_indices is None else int(global_row_indices[int(case_index)])
+                ),
+                "true_logage": true_logage,
+                "true_young": bool(true_logage <= young_logage_max),
+                "young_posterior_sample_count": young_sample_count,
+                "young_probability": young_probability,
+                "young_probability_smoothed": smoothed_probability,
+                "posterior_to_training_prior_odds_ratio": odds_ratio,
+                "posterior_logage_mean": float(posterior_logage.mean()),
+                "posterior_logage_std": float(posterior_logage.std()),
+                "posterior_logage_q16": float(np.quantile(posterior_logage, 0.16)),
+                "posterior_logage_median": float(np.quantile(posterior_logage, 0.5)),
+                "posterior_logage_q84": float(np.quantile(posterior_logage, 0.84)),
+                "conditioned_node_count": int(condition_node_ids.size),
+            }
+        )
+        if int(progress_every) > 0 and (
+            (offset + 1) % int(progress_every) == 0 or offset + 1 == case_indices.size
+        ):
+            print(
+                "Young-probability calibration: "
+                f"sampled {offset + 1}/{int(case_indices.size)} cases",
+                flush=True,
+            )
+
+    probabilities = np.asarray([record["young_probability"] for record in records])
+    labels = np.asarray([record["true_young"] for record in records], dtype=np.bool_)
+    calibration = binary_calibration_metrics(probabilities, labels, num_bins=num_bins)
+    precision_recall = binary_precision_recall_curve(probabilities, labels)
+    reliability_path = plot_young_probability_reliability(
+        output_dir,
+        calibration=calibration,
+    )
+    precision_recall_path = plot_young_probability_precision_recall(
+        output_dir,
+        precision_recall=precision_recall,
+        observed_young_fraction=calibration["observed_young_fraction"],
+    )
+
+    predictions_path = output_dir / "young_probability_predictions.csv"
+    with predictions_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
+
+    arrays_path = output_dir / "young_probability_predictions.npz"
+    np.savez_compressed(
+        arrays_path,
+        case_index=np.asarray([record["case_index"] for record in records], dtype=np.int32),
+        global_row_index=np.asarray(
+            [
+                -1 if record["global_row_index"] is None else record["global_row_index"]
+                for record in records
+            ],
+            dtype=np.int64,
+        ),
+        true_logage=np.asarray([record["true_logage"] for record in records], dtype=np.float32),
+        true_young=labels,
+        young_posterior_sample_count=np.asarray(
+            [record["young_posterior_sample_count"] for record in records], dtype=np.int32
+        ),
+        young_probability=probabilities.astype(np.float32),
+        young_probability_smoothed=np.asarray(
+            [record["young_probability_smoothed"] for record in records], dtype=np.float32
+        ),
+        posterior_logage_mean=np.asarray(
+            [record["posterior_logage_mean"] for record in records], dtype=np.float32
+        ),
+        posterior_logage_std=np.asarray(
+            [record["posterior_logage_std"] for record in records], dtype=np.float32
+        ),
+    )
+
+    precision_recall_summary = {
+        "positive_count": precision_recall["positive_count"],
+        "average_precision": precision_recall["average_precision"],
+    }
+    calibration["training_young_fraction"] = training_young_fraction
+    calibration["mean_probability_minus_training_fraction"] = (
+        None
+        if training_young_fraction is None
+        else calibration["mean_predicted_young_probability"] - training_young_fraction
+    )
+    calibration["young_logage_max"] = float(young_logage_max)
+    calibration["posterior_samples_per_case"] = int(num_samples)
+    calibration["condition_subset_probability"] = float(subset_probability)
+    calibration["probability_quantiles"] = {
+        str(quantile): float(np.quantile(probabilities, quantile))
+        for quantile in (0.0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
+    }
+    calibration["precision_recall"] = precision_recall_summary
+    calibration["predictions_csv"] = str(predictions_path)
+    calibration["predictions_npz"] = str(arrays_path)
+    calibration["reliability_plot"] = str(reliability_path)
+    calibration["precision_recall_plot"] = (
+        None if precision_recall_path is None else str(precision_recall_path)
+    )
+    return calibration
+
+
 def compute_tarp_curve(
     posterior_theta: np.ndarray,
     true_theta: np.ndarray,
@@ -715,6 +1168,12 @@ def run_tarp_split(
 
 def main() -> None:
     args = parse_args()
+    if args.young_probability_cases < 0:
+        raise ValueError("young_probability_cases must be non-negative.")
+    if args.young_probability_cases > 0 and args.young_probability_samples <= 0:
+        raise ValueError("young_probability_samples must be positive when calibration is enabled.")
+    if args.young_probability_cases > 0 and args.young_probability_bins <= 0:
+        raise ValueError("young_probability_bins must be positive when calibration is enabled.")
     checkpoint_path = Path(args.checkpoint).expanduser().resolve()
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
@@ -729,25 +1188,54 @@ def main() -> None:
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     setup = json.loads(setup_path.read_text(encoding="utf-8"))
+    is_streaming_checkpoint = bool(
+        setup.get("data_build_args", {}).get("streaming_full_parquet")
+    )
+    if args.test_source == "validation" and not is_streaming_checkpoint:
+        raise ValueError(
+            "--test-source validation is only available for streaming checkpoints with a saved "
+            "validation subset. Use --test-source draw for subset-trained checkpoints."
+        )
+    if args.test_source == "validation" and args.strict_holdout:
+        raise ValueError(
+            "--strict-holdout is unnecessary with --test-source validation; the saved validation "
+            "rows were already excluded from streaming training."
+        )
+    if args.test_source == "draw" and args.strict_holdout and is_streaming_checkpoint:
+        raise ValueError(
+            "--strict-holdout cannot reconstruct all rows seen by a streaming checkpoint. Use "
+            "--test-source validation to evaluate the exact subset excluded during training."
+        )
 
     training_bundle = build_training_bundle_from_setup(
         setup,
-        include_global_row_indices=args.strict_holdout,
+        include_global_row_indices=args.test_source == "draw" and args.strict_holdout,
     )
     excluded_row_indices = None
-    if args.strict_holdout:
+    if args.test_source == "validation":
+        test_bundle = build_streaming_validation_bundle_from_setup(setup)
+        holdout_mode = "saved_streaming_validation"
+        excluded_training_row_count = int(test_bundle.raw_data.shape[0])
+    else:
+        holdout_mode = "fresh_draw"
+    if args.test_source == "draw" and args.strict_holdout:
         if "global_row_indices" not in training_bundle.metadata:
             raise ValueError("strict holdout requested, but training row IDs were not reconstructed.")
         excluded_row_indices = np.asarray(training_bundle.metadata["global_row_indices"], dtype=np.int64)
-    test_bundle = build_test_bundle_from_setup(
-        setup,
-        test_rows=args.test_rows,
-        test_scan_rows=args.test_scan_rows,
-        test_seed=args.test_seed,
-        young_logage_max=args.young_logage_max,
-        exclude_global_row_indices=excluded_row_indices,
-        include_global_row_indices=args.strict_holdout,
-    )
+        holdout_mode = "training_rows_excluded_from_draw"
+    if args.test_source == "draw":
+        test_bundle = build_test_bundle_from_setup(
+            setup,
+            test_rows=args.test_rows,
+            test_scan_rows=args.test_scan_rows,
+            test_seed=args.test_seed,
+            young_logage_max=args.young_logage_max,
+            exclude_global_row_indices=excluded_row_indices,
+            include_global_row_indices=args.strict_holdout,
+        )
+        excluded_training_row_count = (
+            0 if excluded_row_indices is None else int(excluded_row_indices.size)
+        )
     config = config_from_setup(setup)
     experiment = SimformerExperiment(
         config,
@@ -768,6 +1256,12 @@ def main() -> None:
         candidate_mask=np.ones(test_bundle.raw_data.shape[0], dtype=bool),
         max_cases=max(args.posterior_mean_cases, args.tarp_cases),
         seed=args.eval_seed,
+    )
+    young_probability_indices = select_cases(
+        test_bundle,
+        candidate_mask=np.ones(test_bundle.raw_data.shape[0], dtype=bool),
+        max_cases=args.young_probability_cases,
+        seed=args.eval_seed + 3,
     )
     include_young_corners = args.corner_splits in {"both", "young"}
     include_old_corners = args.corner_splits in {"both", "old"}
@@ -832,6 +1326,20 @@ def main() -> None:
         seed=args.eval_seed + 30,
     )
 
+    young_probability_calibration = young_probability_calibration_diagnostic(
+        experiment,
+        test_bundle,
+        output_dir,
+        case_indices=young_probability_indices,
+        num_samples=args.young_probability_samples,
+        num_bins=args.young_probability_bins,
+        young_logage_max=args.young_logage_max,
+        subset_probability=args.condition_subset_probability,
+        training_young_fraction=training_young_fraction_from_setup(setup),
+        progress_every=args.young_probability_progress_every,
+        seed=args.eval_seed + 70,
+    )
+
     tarp_summaries = {
         "all": run_tarp_split(
             experiment,
@@ -875,13 +1383,17 @@ def main() -> None:
         "test_shape": tuple(test_bundle.raw_data.shape),
         "training_shape": tuple(training_bundle.raw_data.shape),
         "young_logage_max": args.young_logage_max,
-        "strict_holdout": bool(args.strict_holdout),
-        "excluded_training_row_count": 0 if excluded_row_indices is None else int(excluded_row_indices.size),
+        "test_source": args.test_source,
+        "holdout_mode": holdout_mode,
+        "strict_holdout": bool(args.strict_holdout or args.test_source == "validation"),
+        "strict_holdout_requested": bool(args.strict_holdout),
+        "excluded_training_row_count": excluded_training_row_count,
         "test_global_row_indices": test_bundle.metadata.get("global_row_indices", None),
         "test_sampling_stats": test_bundle.metadata["sampling_stats"],
         "plots": plot_summaries,
         "corners": corner_summaries,
         "posterior_mean": posterior_mean,
+        "young_probability_calibration": young_probability_calibration,
         "tarp": tarp_summaries,
     }
     summary_path = output_dir / "astro_evaluation_summary.json"

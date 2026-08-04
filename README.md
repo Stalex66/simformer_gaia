@@ -121,6 +121,31 @@ python train_astro_model_streaming.py \
   --wandb-mode online
 ```
 
+The streaming setup file records the validation row IDs that were excluded from every training
+epoch. Use that exact holdout to test whether the posterior assigns calibrated mass to young ages:
+
+```bash
+python evaluate_astro_model.py \
+  --checkpoint model_checkpoint_astro_fields1234_streaming/best_model.pkl \
+  --test-source validation \
+  --output-dir evaluation_outputs_astro_fields1234_calibration \
+  --young-logage-max 7.8 \
+  --young-probability-cases 4096 \
+  --young-probability-samples 128 \
+  --young-probability-bins 10 \
+  --corner-cases 0 \
+  --posterior-mean-cases 0 \
+  --tarp-cases 0
+```
+
+For a quick server smoke test, first use `--young-probability-cases 128`. The full run writes
+per-star posterior masses to `young_probability_predictions.csv`, plus reliability and
+precision-recall plots and Brier score, log loss, calibration error, and mean posterior young
+probability in `astro_evaluation_summary.json`. The cases are sampled without selecting on true
+age, so their mean posterior young probability can be compared directly with the holdout young
+fraction. Do not use `--strict-holdout` with a streaming checkpoint; `--test-source validation`
+is the exact holdout for that training mode.
+
 For quick debugging only, add `--stats-scan-rows 100000 --steps-per-epoch 10`. Do not use
 those caps for the actual full-data run.
 Use `--no-age-stratified-batches` for purely sequential faithful streaming. Use
