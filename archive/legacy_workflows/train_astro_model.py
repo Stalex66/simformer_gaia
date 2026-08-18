@@ -12,8 +12,8 @@ from train_interface.experiment import ExperimentConfig, SimformerExperiment
 
 
 DEFAULT_PARQUET_PATH = (
-    "/Users/ratzenboe/Documents/work/data_local/mock_galaxy/processed/"
-    "filledNANs_emulator_gaiafull/"
+    "/n/holystore01/LABS/itc_lab/Lab/to-Sebastian/"
+    "filledNANs_emulator_galaxyfull/"
     "galaxia_clusters_fields1234_balanced_young_filledNANs.parquet"
 )
 

@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 
+TRAINER_PATH = Path(__file__).with_name("train_logage_regressor.py")
+
+
 ABLATIONS = {
     "medium_repeat": ["--value-embedding", "repeat"],
     "medium_linear_value": ["--value-embedding", "linear"],
@@ -89,7 +92,7 @@ def main() -> None:
         output_dir = output_root / name
         command = [
             python,
-            "train_logage_regressor.py",
+            str(TRAINER_PATH),
             "--output-dir",
             str(output_dir),
             "--max-rows",

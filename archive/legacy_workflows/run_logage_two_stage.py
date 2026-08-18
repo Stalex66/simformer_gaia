@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 
+TRAINER_PATH = Path(__file__).with_name("train_logage_regressor.py")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run enriched-pretrain then faithful-finetune logAge regressor.")
     parser.add_argument(
@@ -54,7 +57,7 @@ def main() -> None:
     stage1_command = [
         sys.executable,
         "-u",
-        "train_logage_regressor.py",
+        str(TRAINER_PATH),
         "--output-dir",
         str(stage1),
         "--max-rows",
@@ -93,7 +96,7 @@ def main() -> None:
     stage2_command = [
         sys.executable,
         "-u",
-        "train_logage_regressor.py",
+        str(TRAINER_PATH),
         "--output-dir",
         str(stage2),
         "--max-rows",

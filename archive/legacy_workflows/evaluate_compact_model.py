@@ -28,6 +28,7 @@ LATENT_NODE_IDS = np.array([0, 1], dtype=np.int32)
 OBSERVABLE_NODE_IDS = np.array([2, 3, 4], dtype=np.int32)
 OBSERVABLE_FEATURE_INDEX = 1
 POSTERIOR_SAMPLE_COLOR = "crimson"
+DEFAULT_CONFIG_PATH = str(Path(__file__).with_name("simformer_config.json"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,7 +38,7 @@ def parse_args() -> argparse.Namespace:
             "test set and save posterior diagnostics."
         )
     )
-    parser.add_argument("--config-path", default="simformer_config.json")
+    parser.add_argument("--config-path", default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--checkpoint", default="model_checkpoint/best_model.pkl")
     parser.add_argument("--output-dir", default="evaluation_outputs")
     parser.add_argument("--master-seed", type=int, default=5)

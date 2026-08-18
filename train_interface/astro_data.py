@@ -529,6 +529,7 @@ def _iter_limited_batches(
     batch_rows: int,
     seed: int,
     randomize_rows: bool,
+    randomized_row_group_sampling: str = "equal",
 ) -> Any:
     row_group_offsets = np.cumsum(
         [0] + [pf.metadata.row_group(row_group).num_rows for row_group in range(pf.num_row_groups)],
@@ -551,15 +552,36 @@ def _iter_limited_batches(
 
     if max_rows <= 0:
         raise ValueError(f"max_rows must be positive or None, got {max_rows}")
+    if randomized_row_group_sampling not in {"equal", "proportional"}:
+        raise ValueError(
+            "randomized_row_group_sampling must be 'equal' or 'proportional'."
+        )
 
     # Spread small debug/training subsets across row groups instead of taking only
     # the first rows of the combined parquet, which can be source-ordered.
-    per_group_target = max(1, int(math.ceil(max_rows / max(1, pf.num_row_groups) * 1.25)))
     if randomize_rows:
         rng = np.random.default_rng(seed)
-        for row_group in range(pf.num_row_groups):
-            row_group_rows = pf.metadata.row_group(row_group).num_rows
-            take_count = min(per_group_target, row_group_rows)
+        row_group_sizes = np.asarray(
+            [pf.metadata.row_group(row_group).num_rows for row_group in range(pf.num_row_groups)],
+            dtype=np.int64,
+        )
+        if randomized_row_group_sampling == "proportional":
+            requested_rows = min(int(max_rows), int(row_group_sizes.sum()))
+            exact_counts = requested_rows * row_group_sizes / row_group_sizes.sum()
+            take_counts = np.floor(exact_counts).astype(np.int64)
+            remaining = int(requested_rows - take_counts.sum())
+            if remaining:
+                order = np.argsort(-(exact_counts - take_counts), kind="stable")
+                take_counts[order[:remaining]] += 1
+        else:
+            per_group_target = max(
+                1,
+                int(math.ceil(max_rows / max(1, pf.num_row_groups) * 1.25)),
+            )
+            take_counts = np.minimum(row_group_sizes, per_group_target)
+        for row_group, take_count in enumerate(take_counts):
+            row_group_rows = int(row_group_sizes[row_group])
+            take_count = int(take_count)
             if take_count <= 0:
                 continue
             indices = np.sort(rng.choice(row_group_rows, size=take_count, replace=False))
@@ -571,6 +593,7 @@ def _iter_limited_batches(
 
     for row_group in range(pf.num_row_groups):
         row_group_rows = pf.metadata.row_group(row_group).num_rows
+        per_group_target = max(1, int(math.ceil(max_rows / max(1, pf.num_row_groups) * 1.25)))
         take_count = min(per_group_target, row_group_rows)
         if take_count <= 0:
             continue
@@ -824,6 +847,7 @@ def build_astro_data_bundle(
     batch_rows: int = 16_384,
     seed: int = 0,
     randomize_scan_rows: bool = False,
+    randomized_row_group_sampling: str = "equal",
     include_derived_observables: bool = True,
     dust_column: str | None = "Av_2d_infinity",
     include_detection_global_features: bool = True,
@@ -895,6 +919,7 @@ def build_astro_data_bundle(
         batch_rows=batch_rows,
         seed=seed,
         randomize_rows=randomize_scan_rows,
+        randomized_row_group_sampling=randomized_row_group_sampling,
     ):
         scanned_rows += int(batch.num_rows)
         theta_values = _stack_columns(batch, theta_columns)
@@ -1011,6 +1036,7 @@ def build_astro_data_bundle(
         "batch_rows": int(batch_rows),
         "seed": int(seed),
         "randomize_scan_rows": bool(randomize_scan_rows),
+        "randomized_row_group_sampling": randomized_row_group_sampling,
         "theta_columns": list(theta_columns),
         "observable_columns": [spec.obs_col for spec in specs],
         "observable_kinds": [spec.kind for spec in specs],
@@ -1252,6 +1278,7 @@ def compute_astro_streaming_stats(
     include_source_features: bool = False,
     normalize_global_features: bool = True,
     young_logage_max: float = DEFAULT_YOUNG_LOGAGE_MAX,
+    logage_bin_boundaries: Any = None,
 ) -> dict[str, Any]:
     value_count = 0
     value_sum = None
@@ -1266,6 +1293,12 @@ def compute_astro_streaming_stats(
     theta_columns_resolved: list[str] | None = None
     observable_labels: list[str] | None = None
     total_young = 0
+    bin_boundaries = validate_logage_bin_boundaries(logage_bin_boundaries)
+    logage_bin_counts = (
+        None
+        if bin_boundaries is None
+        else np.zeros(bin_boundaries.size + 1, dtype=np.int64)
+    )
 
     for arrays in iter_astro_record_arrays(
         parquet_path,
@@ -1325,7 +1358,14 @@ def compute_astro_streaming_stats(
 
         if theta_columns_resolved is not None and "logAge" in theta_columns_resolved:
             logage_idx = theta_columns_resolved.index("logAge")
-            total_young += int((arrays["state_values"][:, logage_idx] <= young_logage_max).sum())
+            logage_values = arrays["state_values"][:, logage_idx]
+            total_young += int((logage_values <= young_logage_max).sum())
+            if logage_bin_counts is not None:
+                assignments = assign_logage_bins(logage_values, bin_boundaries)
+                logage_bin_counts += np.bincount(
+                    assignments,
+                    minlength=logage_bin_counts.size,
+                )
 
     if value_count == 0 or value_sum is None or value_sumsq is None:
         raise ValueError("No finite rows were found while computing streaming astro stats.")
@@ -1357,7 +1397,7 @@ def compute_astro_streaming_stats(
             global_stats["mean"][name] = float(mean)
             global_stats["std"][name] = float(std)
 
-    return {
+    stats = {
         "kind": "astro_streaming_stats",
         "source_path": str(Path(parquet_path).expanduser()),
         "rows": int(value_count),
@@ -1376,6 +1416,231 @@ def compute_astro_streaming_stats(
         },
         "global_feature_stats": global_stats,
     }
+    if logage_bin_counts is not None:
+        stats["logage_bin_boundaries"] = bin_boundaries.astype(float).tolist()
+        stats["logage_bin_counts"] = logage_bin_counts.astype(int).tolist()
+        stats["logage_bin_fractions"] = (
+            logage_bin_counts.astype(np.float64) / float(value_count)
+        ).tolist()
+    return stats
+
+
+def young_resampling_probabilities(
+    source_young_fraction: float,
+    target_young_fraction: float,
+) -> dict[str, float]:
+    """Return Bernoulli inclusion probabilities for binary age resampling.
+
+    The more abundant stratum is thinned while every row from the rarer stratum
+    is retained.  This changes the expected young fraction without duplicating
+    rows and keeps the sampling density ratio explicit for posterior correction.
+    """
+    source = float(source_young_fraction)
+    target = float(target_young_fraction)
+    if not 0.0 <= source <= 1.0:
+        raise ValueError("source_young_fraction must be in [0, 1].")
+    if not 0.0 <= target <= 1.0:
+        raise ValueError("target_young_fraction must be in [0, 1].")
+    if source == target:
+        young_probability = 1.0
+        old_probability = 1.0
+    elif source == 0.0:
+        if target > 0.0:
+            raise ValueError("Cannot create young rows when source_young_fraction is zero.")
+        young_probability = 0.0
+        old_probability = 1.0
+    elif source == 1.0:
+        if target < 1.0:
+            raise ValueError("Cannot create old rows when source_young_fraction is one.")
+        young_probability = 1.0
+        old_probability = 0.0
+    elif target > source:
+        young_probability = 1.0
+        old_probability = source * (1.0 - target) / (target * (1.0 - source))
+    else:
+        young_probability = target * (1.0 - source) / (source * (1.0 - target))
+        old_probability = 1.0
+
+    expected_retained_fraction = (
+        source * young_probability + (1.0 - source) * old_probability
+    )
+    return {
+        "source_young_fraction": source,
+        "target_young_fraction": target,
+        "young_inclusion_probability": float(young_probability),
+        "old_inclusion_probability": float(old_probability),
+        "expected_retained_fraction": float(expected_retained_fraction),
+    }
+
+
+def validate_logage_bin_boundaries(boundaries: Any) -> np.ndarray | None:
+    """Validate interior logAge boundaries for bins spanning (-inf, +inf)."""
+    if boundaries is None:
+        return None
+    values = np.asarray(boundaries, dtype=np.float64)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("logage_bin_boundaries must be a non-empty one-dimensional array.")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("logage_bin_boundaries must contain only finite values.")
+    if np.any(np.diff(values) <= 0.0):
+        raise ValueError("logage_bin_boundaries must be strictly increasing.")
+    return values
+
+
+def assign_logage_bins(logage_values: Any, boundaries: Any) -> np.ndarray:
+    """Assign values to (-inf, b0], (b0, b1], ..., (bN, +inf)."""
+    values = np.asarray(logage_values)
+    bin_boundaries = validate_logage_bin_boundaries(boundaries)
+    if bin_boundaries is None:
+        raise ValueError("logage_bin_boundaries are required.")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("logage_values must contain only finite values.")
+    comparison_dtype = (
+        values.dtype
+        if np.issubdtype(values.dtype, np.floating)
+        else np.dtype(np.float64)
+    )
+    comparison_values = values.astype(comparison_dtype, copy=False)
+    comparison_boundaries = bin_boundaries.astype(comparison_dtype)
+    return np.searchsorted(
+        comparison_boundaries,
+        comparison_values,
+        side="left",
+    ).astype(np.int32)
+
+
+def age_bin_resampling_probabilities(
+    source_bin_fractions: Any,
+    target_bin_fractions: Any,
+) -> dict[str, Any]:
+    """Maximize retained rows while changing a categorical age prior.
+
+    Selection is without replacement: one limiting bucket is retained completely
+    and all other buckets are independently thinned.  Every target bucket must
+    have positive source and target mass so posterior importance correction remains
+    finite everywhere.
+    """
+    source = np.asarray(source_bin_fractions, dtype=np.float64)
+    target = np.asarray(target_bin_fractions, dtype=np.float64)
+    if source.ndim != 1 or target.ndim != 1 or source.size != target.size or source.size < 2:
+        raise ValueError(
+            "source_bin_fractions and target_bin_fractions must be one-dimensional "
+            "arrays of the same length with at least two bins."
+        )
+    if not np.all(np.isfinite(source)) or not np.all(np.isfinite(target)):
+        raise ValueError("Age-bin fractions must be finite.")
+    if np.any(source <= 0.0):
+        raise ValueError("Every source age bin must have positive mass.")
+    if np.any(target <= 0.0):
+        raise ValueError("Every target age bin must have positive mass.")
+    if not np.isclose(source.sum(), 1.0, rtol=0.0, atol=1e-8):
+        raise ValueError("source_bin_fractions must sum to 1.")
+    if not np.isclose(target.sum(), 1.0, rtol=0.0, atol=1e-8):
+        raise ValueError("target_bin_fractions must sum to 1.")
+
+    expected_retained_fraction = float(np.min(source / target))
+    inclusion_probabilities = expected_retained_fraction * target / source
+    inclusion_probabilities = np.minimum(inclusion_probabilities, 1.0)
+    return {
+        "source_bin_fractions": source.astype(float).tolist(),
+        "target_bin_fractions": target.astype(float).tolist(),
+        "bin_inclusion_probabilities": inclusion_probabilities.astype(float).tolist(),
+        "expected_retained_fraction": expected_retained_fraction,
+    }
+
+
+def select_age_bin_resampled_indices(
+    bin_assignments: Any,
+    target_bin_fractions: Any,
+    *,
+    seed: int,
+) -> np.ndarray:
+    """Build a deterministic, maximum-size, without-replacement age-bin view."""
+    assignments = np.asarray(bin_assignments)
+    target = np.asarray(target_bin_fractions, dtype=np.float64)
+    if assignments.ndim != 1 or assignments.size == 0:
+        raise ValueError("bin_assignments must be a non-empty one-dimensional array.")
+    if target.ndim != 1 or target.size < 2:
+        raise ValueError("target_bin_fractions must contain at least two bins.")
+    if np.any(assignments < 0) or np.any(assignments >= target.size):
+        raise ValueError("bin_assignments contain an out-of-range bin ID.")
+    counts = np.bincount(assignments.astype(np.int64), minlength=target.size)
+    source = counts.astype(np.float64) / float(assignments.size)
+    metadata = age_bin_resampling_probabilities(source, target)
+    retained_rows = max(
+        1,
+        int(math.floor(assignments.size * metadata["expected_retained_fraction"])),
+    )
+    exact_counts = retained_rows * target
+    selected_counts = np.floor(exact_counts).astype(np.int64)
+    remaining = int(retained_rows - selected_counts.sum())
+    if remaining:
+        order = np.argsort(-(exact_counts - selected_counts), kind="stable")
+        for bin_id in order:
+            if remaining == 0:
+                break
+            if selected_counts[bin_id] < counts[bin_id]:
+                selected_counts[bin_id] += 1
+                remaining -= 1
+    if remaining:
+        for bin_id in np.argsort(-(counts - selected_counts), kind="stable"):
+            add = min(remaining, int(counts[bin_id] - selected_counts[bin_id]))
+            selected_counts[bin_id] += add
+            remaining -= add
+            if remaining == 0:
+                break
+    if remaining:
+        raise ValueError("Could not allocate the requested age-bin validation view.")
+
+    rng = np.random.default_rng(seed)
+    selected = []
+    for bin_id, selected_count in enumerate(selected_counts):
+        indices = np.flatnonzero(assignments == bin_id)
+        selected.append(rng.choice(indices, size=int(selected_count), replace=False))
+    return rng.permutation(np.concatenate(selected)).astype(np.int64, copy=False)
+
+
+def select_binary_resampled_indices(
+    young_mask: np.ndarray,
+    target_young_fraction: float,
+    *,
+    seed: int,
+) -> np.ndarray:
+    """Select a without-replacement view with the requested binary prevalence."""
+    young_mask = np.asarray(young_mask, dtype=np.bool_)
+    if young_mask.ndim != 1 or young_mask.size == 0:
+        raise ValueError("young_mask must be a non-empty one-dimensional array.")
+    target = float(target_young_fraction)
+    if not 0.0 <= target <= 1.0:
+        raise ValueError("target_young_fraction must be in [0, 1].")
+
+    young_indices = np.flatnonzero(young_mask)
+    old_indices = np.flatnonzero(~young_mask)
+    if target > 0.0 and young_indices.size == 0:
+        raise ValueError("Cannot select a positive young fraction without young rows.")
+    if target < 1.0 and old_indices.size == 0:
+        raise ValueError("Cannot select an old fraction without old rows.")
+
+    rng = np.random.default_rng(seed)
+    if target == 0.0:
+        selected = old_indices
+    elif target == 1.0:
+        selected = young_indices
+    elif target >= float(young_mask.mean()):
+        old_count = min(
+            old_indices.size,
+            int(round(young_indices.size * (1.0 - target) / target)),
+        )
+        selected_old = rng.choice(old_indices, size=old_count, replace=False)
+        selected = np.concatenate([young_indices, selected_old])
+    else:
+        young_count = min(
+            young_indices.size,
+            int(round(old_indices.size * target / (1.0 - target))),
+        )
+        selected_young = rng.choice(young_indices, size=young_count, replace=False)
+        selected = np.concatenate([selected_young, old_indices])
+    return rng.permutation(selected).astype(np.int64, copy=False)
 
 
 def iter_normalized_astro_training_batches(
@@ -1401,6 +1666,11 @@ def iter_normalized_astro_training_batches(
     pad_last_batch: bool = True,
     stratify_logage_batches: bool = False,
     stratified_young_fraction: float | None = None,
+    resample_young_fraction: float | None = None,
+    source_young_fraction: float | None = None,
+    resample_logage_bin_boundaries: Any = None,
+    resample_logage_source_fractions: Any = None,
+    resample_logage_target_fractions: Any = None,
     min_young_per_batch: int = 0,
     max_stratification_buffer_batches: int = 256,
     young_logage_max: float = DEFAULT_YOUNG_LOGAGE_MAX,
@@ -1430,6 +1700,42 @@ def iter_normalized_astro_training_batches(
     logage_idx = theta_columns_resolved.index("logAge") if "logAge" in theta_columns_resolved else None
     if stratify_logage_batches and logage_idx is None:
         raise ValueError("stratify_logage_batches requires 'logAge' in theta_columns.")
+    bin_boundaries = validate_logage_bin_boundaries(resample_logage_bin_boundaries)
+    if resample_young_fraction is not None and bin_boundaries is not None:
+        raise ValueError(
+            "resample_young_fraction and resample_logage_bin_boundaries are mutually exclusive."
+        )
+    if (resample_young_fraction is not None or bin_boundaries is not None) and logage_idx is None:
+        raise ValueError("Age resampling requires 'logAge' in theta_columns.")
+    resampling = None
+    if resample_young_fraction is not None:
+        if source_young_fraction is None:
+            raise ValueError(
+                "source_young_fraction is required when resample_young_fraction is enabled."
+            )
+        resampling = young_resampling_probabilities(
+            source_young_fraction,
+            resample_young_fraction,
+        )
+    age_bin_resampling = None
+    age_bin_target_fractions = None
+    if bin_boundaries is not None:
+        if resample_logage_source_fractions is None or resample_logage_target_fractions is None:
+            raise ValueError(
+                "Both source and target logAge-bin fractions are required for age-bin resampling."
+            )
+        age_bin_resampling = age_bin_resampling_probabilities(
+            resample_logage_source_fractions,
+            resample_logage_target_fractions,
+        )
+        age_bin_target_fractions = np.asarray(
+            age_bin_resampling["target_bin_fractions"],
+            dtype=np.float64,
+        )
+        if age_bin_target_fractions.size != bin_boundaries.size + 1:
+            raise ValueError(
+                "Age-bin fraction count must equal len(logage_bin_boundaries) + 1."
+            )
     if stratified_young_fraction is None:
         stratified_young_fraction = 0.0
     if not 0.0 <= float(stratified_young_fraction) <= 1.0:
@@ -1447,9 +1753,18 @@ def iter_normalized_astro_training_batches(
     regular_buffer = empty_buffer()
     young_buffer = empty_buffer()
     old_buffer = empty_buffer()
+    age_bin_buffers = (
+        []
+        if age_bin_target_fractions is None
+        else [empty_buffer() for _ in range(age_bin_target_fractions.size)]
+    )
+    age_bin_batch_index = 0
+    pending_age_bin_counts: np.ndarray | None = None
     rng = np.random.default_rng(seed)
 
-    def normalize_arrays(arrays: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def normalize_arrays(
+        arrays: dict[str, Any],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
         observed_values = arrays["observed_values"].astype(np.float32, copy=False)
         x = ((observed_values - value_means) / value_stds).astype(np.float32, copy=False)[..., None]
         node_features, _ = _build_node_features(
@@ -1468,13 +1783,21 @@ def iter_normalized_astro_training_batches(
         )
         if logage_idx is None:
             young_mask = np.zeros((x.shape[0],), dtype=bool)
+            age_bin_ids = None
         else:
-            young_mask = arrays["state_values"][:, logage_idx] <= young_logage_max
+            logage_values = arrays["state_values"][:, logage_idx]
+            young_mask = logage_values <= young_logage_max
+            age_bin_ids = (
+                None
+                if bin_boundaries is None
+                else assign_logage_bins(logage_values, bin_boundaries)
+            )
         return (
             x,
             node_features.astype(np.float32, copy=False),
             global_features.astype(np.float32, copy=False),
             young_mask,
+            age_bin_ids,
         )
 
     def append_to_buffer(buffer: dict[str, Any], x, node_features, global_features) -> None:
@@ -1486,9 +1809,40 @@ def iter_normalized_astro_training_batches(
         buffer["rows"] += int(x.shape[0])
 
     def append_arrays(arrays: dict[str, Any]) -> None:
-        x, node_features, global_features, young_mask = normalize_arrays(arrays)
+        x, node_features, global_features, young_mask, age_bin_ids = normalize_arrays(arrays)
+        if resampling is not None:
+            inclusion_probability = np.where(
+                young_mask,
+                resampling["young_inclusion_probability"],
+                resampling["old_inclusion_probability"],
+            )
+            keep = rng.random(young_mask.size) < inclusion_probability
+            x = x[keep]
+            node_features = node_features[keep]
+            global_features = global_features[keep]
+            young_mask = young_mask[keep]
+        if age_bin_resampling is not None:
+            if age_bin_ids is None:
+                raise ValueError("Internal error: missing logAge-bin assignments.")
+            inclusion_probabilities = np.asarray(
+                age_bin_resampling["bin_inclusion_probabilities"],
+                dtype=np.float64,
+            )
+            keep = rng.random(age_bin_ids.size) < inclusion_probabilities[age_bin_ids]
+            x = x[keep]
+            node_features = node_features[keep]
+            global_features = global_features[keep]
+            young_mask = young_mask[keep]
+            age_bin_ids = age_bin_ids[keep]
         if not stratify_logage_batches:
             append_to_buffer(regular_buffer, x, node_features, global_features)
+            return
+        if age_bin_resampling is not None:
+            if age_bin_ids is None:
+                raise ValueError("Internal error: missing retained logAge-bin assignments.")
+            for bin_id, buffer in enumerate(age_bin_buffers):
+                mask = age_bin_ids == bin_id
+                append_to_buffer(buffer, x[mask], node_features[mask], global_features[mask])
             return
         append_to_buffer(young_buffer, x[young_mask], node_features[young_mask], global_features[young_mask])
         old_mask = ~young_mask
@@ -1574,6 +1928,53 @@ def iter_normalized_astro_training_batches(
         permutation = rng.permutation(batch[0].shape[0])
         return tuple(part[permutation] for part in batch)
 
+    def age_bin_counts_for_batch(batch_index: int) -> np.ndarray:
+        if age_bin_target_fractions is None:
+            raise ValueError("Internal error: missing age-bin target fractions.")
+        cumulative = np.cumsum(age_bin_target_fractions)
+        cumulative[-1] = 1.0
+        rows_before = int(batch_index) * global_batch_size
+        rows_after = rows_before + global_batch_size
+        cumulative_before = np.floor(rows_before * cumulative + 1e-10).astype(np.int64)
+        cumulative_after = np.floor(rows_after * cumulative + 1e-10).astype(np.int64)
+        counts_before = np.diff(np.concatenate(([0], cumulative_before)))
+        counts_after = np.diff(np.concatenate(([0], cumulative_after)))
+        return counts_after - counts_before
+
+    def pop_age_bin_stratified_batch() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        nonlocal age_bin_batch_index, pending_age_bin_counts
+        if pending_age_bin_counts is None:
+            pending_age_bin_counts = age_bin_counts_for_batch(age_bin_batch_index)
+        requested = pending_age_bin_counts
+        available = np.asarray([buffer["rows"] for buffer in age_bin_buffers], dtype=np.int64)
+        if np.all(available >= requested):
+            selected_counts = requested.copy()
+        else:
+            total_buffered = int(available.sum())
+            if total_buffered < max_stratification_buffer_rows or total_buffered < global_batch_size:
+                return None
+            selected_counts = np.minimum(available, requested)
+            remaining = int(global_batch_size - selected_counts.sum())
+            while remaining:
+                spare = available - selected_counts
+                bin_id = int(np.argmax(spare))
+                if spare[bin_id] <= 0:
+                    return None
+                add = min(remaining, int(spare[bin_id]))
+                selected_counts[bin_id] += add
+                remaining -= add
+
+        parts = [
+            take_from_buffer(buffer, int(count))
+            for buffer, count in zip(age_bin_buffers, selected_counts)
+            if count > 0
+        ]
+        batch = tuple(np.concatenate([part[idx] for part in parts], axis=0) for idx in range(3))
+        permutation = rng.permutation(batch[0].shape[0])
+        pending_age_bin_counts = None
+        age_bin_batch_index += 1
+        return tuple(part[permutation] for part in batch)
+
     def pad_batch(x: np.ndarray, node_features: np.ndarray, global_features: np.ndarray):
         if x.shape[0] == global_batch_size:
             return x, node_features, global_features
@@ -1601,11 +2002,18 @@ def iter_normalized_astro_training_batches(
             if values is not None:
                 yield pad_batch(*values)
             return
-        parts = [
-            part
-            for part in (flush_buffer(young_buffer), flush_buffer(old_buffer))
-            if part is not None
-        ]
+        if age_bin_resampling is not None:
+            parts = [
+                part
+                for part in (flush_buffer(buffer) for buffer in age_bin_buffers)
+                if part is not None
+            ]
+        else:
+            parts = [
+                part
+                for part in (flush_buffer(young_buffer), flush_buffer(old_buffer))
+                if part is not None
+            ]
         if not parts:
             return
         x = np.concatenate([part[0] for part in parts], axis=0)
@@ -1637,7 +2045,12 @@ def iter_normalized_astro_training_batches(
     ):
         append_arrays(arrays)
         while True:
-            batch = pop_stratified_batch() if stratify_logage_batches else pop_regular_batch()
+            if not stratify_logage_batches:
+                batch = pop_regular_batch()
+            elif age_bin_resampling is not None:
+                batch = pop_age_bin_stratified_batch()
+            else:
+                batch = pop_stratified_batch()
             if batch is None:
                 break
             yield batch

@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 
+TRAINER_PATH = Path(__file__).with_name("train_logage_regressor.py")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run compact logAge feature ablations.")
     parser.add_argument("--output-root", default="logage_feature_ablations_20k_uniform10_min6")
@@ -27,7 +30,7 @@ def base_command(args: argparse.Namespace, output_dir: Path, seed: int) -> list[
     return [
         sys.executable,
         "-u",
-        "train_logage_regressor.py",
+        str(TRAINER_PATH),
         "--output-dir",
         str(output_dir),
         "--max-rows",

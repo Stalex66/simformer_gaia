@@ -20,6 +20,10 @@ build/
 *.egg
 *.pyc
 .DS_Store
+.ipynb_checkpoints/
+.pytest_cache/
+*.out
+*.err
 wandb/
 model_checkpoint*/
 evaluation_outputs*/
