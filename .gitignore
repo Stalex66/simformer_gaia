@@ -21,6 +21,7 @@ build/
 *.pyc
 .DS_Store
 .ipynb_checkpoints/
+*.ipynb
 .pytest_cache/
 *.out
 *.err
@@ -34,3 +35,13 @@ logage_two_stage*/
 simformer_runs/
 *.npz
 *.pkl
+
+# Local experimental worktrees and non-Python tooling are outside the focused astro package.
+/dev_jax_flow/
+/dev_pytorch_flow/
+/dev_pytorch_post_flow/
+/dev_simformer_slim/
+/simformer_train/
+/node_modules/
+/package.json
+/package-lock.json

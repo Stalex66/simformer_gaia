@@ -1,14 +1,10 @@
 import functools
 import math
-
 import jax
 import jax.numpy as jnp
 import numpy as np
-
 import haiku as hk
-from typing import Callable, Sequence, Optional, Union, Any, Tuple, Iterable
-
-import warnings
+from typing import Optional
 
 
 class MultiHeadAttention(hk.MultiHeadAttention):

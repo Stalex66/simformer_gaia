@@ -1,8 +1,6 @@
 import jax
 import jax.numpy as jnp
 
-from functools import partial
-
 
 # General root-finding algorithm
 def newton_raphson(f, x0, tol=1e-6, max_iter=50):
