@@ -217,6 +217,13 @@ $$
 not a point estimator of age. A small posterior-mean error does not establish a calibrated
 posterior, and a broad posterior can be correct when the measurements are weak or missing.
 
+Evaluation results are maintained as model-specific reports:
+
+- [completed natural-prior baseline evaluation](docs/evaluations/natural_prior_baseline/README.md),
+  including result tables and all five evaluation plots;
+- [multi-bin age-resampled evaluation](docs/evaluations/multi_bin_age_resampled/README.md), which
+  tracks the active training run and will hold its final corrected results and plots.
+
 #### Data, code, and model lineage
 
 The server paths below are the paths used for the current run. A handover to another filesystem
@@ -235,6 +242,8 @@ must update the parquet path; checkpoint setup JSON files retain the original ab
 | Active age-bin model | `model_checkpoint_astro_fields1234_streaming_agebins10/best_model.pkl` | Best completed epoch from Slurm job `39632315`; file changes while training continues |
 | Active model setup | `model_checkpoint_astro_fields1234_streaming_agebins10/astro_training_setup.json` | Seven-bin proposal and proportional validation metadata |
 | Evaluator | `evaluate_astro_model.py` | Calibration, proper posterior scores, coverage, SNR/availability strata, evidence removal |
+| Completed evaluation | `docs/evaluations/natural_prior_baseline/README.md` | Results, interpretation, provenance, and all baseline plots |
+| Active-run evaluation | `docs/evaluations/multi_bin_age_resampled/README.md` | Frozen-checkpoint protocol and pending result table for the age-resampled model |
 | Focused tests | `tests/test_evaluate_astro_model.py`, `tests/test_astro_age_resampling.py` | Calibration math, validation reconstruction, resampling, and degradation-suite tests |
 
 The active training command is equivalent to the following. It starts from scratch, uses the full
@@ -359,7 +368,7 @@ $$
 The optional post-calibrator fits only an intercept $b$:
 
 $$
-p_{\mathrm{cal}}(x)=\sigma\!\left(\operatorname{logit}(p_t(x))+b\right).
+p_{\mathrm{cal}}(x)=\sigma\!\left(\mathrm{logit}(p_t(x))+b\right).
 $$
 
 This preserves ranking and corrects a global log-odds offset; it cannot repair wrong ranking,
@@ -386,23 +395,11 @@ young because the legacy candidate draw landed on unusually young row groups. It
 training-excluded holdout, so conditional diagnostics on those rows are useful, but it is not a
 representative estimate of catalog-wide prevalence calibration.
 
-The existing 4,096-case baseline evaluation found:
-
-| Quantity | Result | Interpretation |
-| --- | ---: | --- |
-| Holdout young fraction | 0.02905 | Higher than the source prior because of the legacy holdout draw |
-| Mean raw posterior young probability | 0.00923 | Close to the 0.00760 training prior, well below this holdout prevalence |
-| Brier score | 0.02416 | Better than the prevalence-only score of about 0.02821, but not well calibrated |
-| Log loss | 0.12150 | Proper score; lower is better and only meaningful against the same cases |
-| ECE | 0.01982 | Dominated by under-assigned young probability; bin uncertainty must also be inspected |
-| Average precision | 0.41570 | Strong ranking relative to the 0.02905 prevalence baseline |
-
-This is the characteristic pattern behind the decision to rebalance and correct: the old model can
-rank young candidates, but its probability scale tracks its much lower training prior. An
-exploratory 512-case binary prior correction to the saved holdout prevalence moved the mean
-probability from 0.00800 to 0.02626 versus 0.02734 observed and improved Brier score from 0.02325 to
-0.02051. That run contained only 14 young stars. Its additional post-calibration test half contained
-only six, so it demonstrates code behavior rather than a publishable calibration estimate.
+The completed 8,192-case probability evaluation and 2,048-case posterior stress test are reported
+with all plots in the
+[natural-prior evaluation README](docs/evaluations/natural_prior_baseline/README.md). Its young-star
+average precision is `0.41748`, but its prevalence-based reliability curve must not be transported
+to the source catalog or used to fit a deployment post-calibrator.
 
 The active age-bin model fixes both experimental-design issues: it has much more young training
 support, and its proportional validation draw contains 0.8118% young, close to the 0.7597% source
@@ -488,35 +485,10 @@ stars had detected parallax and only three were young, so none of these numbers 
 calibration conclusion; they verify checkpoint loading, exact holdout reconstruction, sampling,
 aggregation, and plot generation.
 
-For a final age-bin-model run after training has stopped, use a new output directory, at least 512
-posterior samples per calibration case, and restore the source catalog prior:
-
-```bash
-python -u evaluate_astro_model.py \
-  --checkpoint model_checkpoint_astro_fields1234_streaming_agebins10/best_model.pkl \
-  --test-source validation \
-  --output-dir evaluation_outputs_astro_fields1234_agebins10_final \
-  --young-logage-max 7.8 \
-  --young-probability-cases 8192 \
-  --young-probability-samples 512 \
-  --young-probability-bins 10 \
-  --young-probability-target-logage-bin-fractions source \
-  --young-probability-post-calibration-fraction 0.5 \
-  --information-degradation-cases 2048 \
-  --information-degradation-samples 256 \
-  --information-degradation-fractions 1,0.75,0.5,0.25,0 \
-  --information-degradation-bins 5 \
-  --corner-cases 0 \
-  --posterior-mean-cases 0 \
-  --tarp-cases 0
-```
-
-The final review should check counts and uncertainty, not just whether a curve looks close to a
-diagonal. Required evidence is: representative holdout provenance; mean probability versus
-prevalence; reliability points with Wilson intervals; Brier/log loss versus stated baselines;
-average precision versus prevalence; adequate importance ESS; PIT/coverage; and stable degradation
-behavior across SNR and missingness. Do not choose the target prior, calibration intercept, SNR-bin
-boundaries, or stopping checkpoint because they improve the same reported test metrics.
+The exact frozen-checkpoint procedure, final command, pending result table, plot inventory, and
+review checklist for the active model are maintained in its
+[multi-bin age-resampled evaluation README](docs/evaluations/multi_bin_age_resampled/README.md).
+Do not evaluate its mutable checkpoint as the final model while training is active.
 
 For quick debugging only, add `--stats-scan-rows 100000 --steps-per-epoch 10`. Do not use
 those caps for the actual full-data run.
@@ -567,40 +539,15 @@ If you use this code, please cite the following [paper](https://arxiv.org/abs/24
 }
 ```
 
-## Completed evaluation: natural-prior streaming baseline
+## Model evaluation comparison
 
-The completed baseline checkpoint
-`model_checkpoint_astro_fields1234_streaming/best_model.pkl` was evaluated on 2026-08-19 using
-the exact validation row IDs in its saved `astro_training_setup.json`. Its training source was:
+| Model | Training age prior | Evaluation status | Young AP | Brier score | Mean `logAge` CRPS | 90% coverage |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| [Natural-prior baseline](docs/evaluations/natural_prior_baseline/README.md) | Source prior; 0.760% young | Completed | 0.41748 | 0.02492 | 0.20366 | 0.8755 |
+| [Multi-bin age-resampled](docs/evaluations/multi_bin_age_resampled/README.md) | Seven-bin proposal; 10% young | Training; final evaluation pending | Pending | Pending | Pending | Pending |
 
-```text
-/n/holystore01/LABS/itc_lab/Lab/to-Sebastian/filledNANs_emulator_galaxyfull/galaxia_clusters_fields1234_balanced_young_filledNANs.parquet
-```
-
-This is the earlier model that spread young stars across streaming batches at the unchanged natural
-young fraction (`0.0075967`, about 7.8 expected young stars per 1,024-row batch). It did not use the
-new multi-bin age proposal and therefore does not require prior correction. Training stopped after
-46 epochs and selected epoch 26 by validation loss.
-
-The evaluation used 8,192 cases with 512 posterior samples for young-star probability diagnostics,
-plus 2,048 cases with 256 samples at each of five nested evidence levels. Main findings are:
-
-- average precision `0.417`, versus the evaluated sample's `0.0297` prevalence baseline;
-- Brier score `0.02492`, versus `0.02878` for the same-case constant-prevalence predictor;
-- central 50%, 80%, and 90% age-posterior coverage of `50.9%`, `77.6%`, and `87.5%`;
-- mean `logAge` CRPS worsening from `0.2037` to `0.2159` as all measured values are removed;
-- mean posterior age SD broadening from `0.3161` to `0.3233` under the same removal;
-- useful young posterior mass for true young stars: mean `0.0985`, median `0.0605`.
-
-The saved legacy validation set overrepresents young stars (about 3.14% versus 0.76% in the source
-catalog). It is a genuine training-excluded holdout, but it cannot establish catalog-wide
-prevalence calibration or be used to fit a deployment post-calibrator. The evaluation instead
-provides a baseline for ranking, full-posterior coverage, and paired information degradation.
-
-![Baseline young-star reliability](docs/figures/natural_prior_baseline/young_probability_reliability.png)
-
-![Baseline controlled evidence removal](docs/figures/natural_prior_baseline/posterior_information_degradation.png)
-
-See [the full natural-prior baseline evaluation](docs/evaluation_natural_prior_baseline.md) for
-the checkpoint and setup hashes, exact command, training configuration, metric definitions,
-complete interpretation, SNR/availability results, limitations, and all five tracked figures.
+The baseline is the currently available evaluated model. It ranks young stars usefully and its
+posterior degrades sensibly as measured values are removed, but its legacy holdout overrepresents
+young stars and cannot establish source-population probability calibration. The active multi-bin
+model has more young training support and a source-representative validation design; its posterior
+must be corrected back to the source age-bin prior before the final comparison is filled in.

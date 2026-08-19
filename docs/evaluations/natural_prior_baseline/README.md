@@ -1,3 +1,6 @@
+[Back to the project README](../../../README.md) ·
+[Multi-bin age-resampled evaluation](../multi_bin_age_resampled/README.md)
+
 # Natural-prior streaming model posterior evaluation
 
 - Evaluation date: 2026-08-19
@@ -30,6 +33,20 @@ measured values while preserving the real missingness and uncertainty metadata r
 from `0.2037` to `0.2159` and posterior standard deviation from `0.3161` to `0.3233`. The changes are
 statistically clear but modest, showing that the selection/missingness metadata retains substantial
 information and/or that the model uses measured values only moderately.
+
+### Headline results
+
+| Quantity | Result | Reference or interpretation |
+| --- | ---: | --- |
+| Young-probability cases | 8,192 | 243 true young stars |
+| Average precision | 0.41748 | 0.02966 prevalence baseline |
+| Brier score | 0.02492 | 0.02878 constant-prevalence score |
+| Log loss | 0.11040 | Lower is better |
+| Mean `logAge` CRPS | 0.20366 | Full naturally available evidence |
+| Mean posterior `logAge` SD | 0.31614 dex | Full naturally available evidence |
+| 50% / 80% / 90% coverage | 0.509 / 0.776 / 0.875 | Central credible intervals |
+| Metadata-only CRPS | 0.21587 | 0.01221 worse than full evidence |
+| Metadata-only posterior SD | 0.32332 dex | 0.00718 broader than full evidence |
 
 This run does **not** establish catalog-wide calibration of $p_Y$. The legacy saved validation set
 contains about 3.14% young stars, versus 0.76% in the source catalog, because its old row-group
@@ -144,7 +161,7 @@ not a simulated counterfactual non-detection.
 
 ## Holdout age distribution
 
-![Saved validation logAge distribution](figures/natural_prior_baseline/test_logage_distribution.png)
+![Saved validation logAge distribution](test_logage_distribution.png)
 
 The exact validation rows are training-excluded, but the legacy candidate scan overrepresents young
 row groups. The full saved validation set is 3.143% young. The randomly selected 8,192 probability
@@ -166,14 +183,14 @@ the reliability comparison below must not be read as a source-population calibra
 | ECE | 0.02073 | Dominated by holdout/training prevalence mismatch |
 | Average precision | 0.41748 | Strong versus 0.02966 no-skill baseline |
 
-![Young-star reliability](figures/natural_prior_baseline/young_probability_reliability.png)
+![Young-star reliability](young_probability_reliability.png)
 
 The reliability points sit above the diagonal, most visibly in the highest-probability bin
 (`0.0746` predicted versus `0.2271` observed). This is consistent with the validation sample's
 higher young prevalence. It is not evidence that an intercept fitted on this validation set would
 be valid for the source catalog; fitting one here would encode the sampling artifact.
 
-![Young-star precision-recall](figures/natural_prior_baseline/young_probability_precision_recall.png)
+![Young-star precision-recall](young_probability_precision_recall.png)
 
 Ranking is clearly better than chance over most recall levels. Separating cases by their true label
 shows that the posterior places useful young mass on true young stars:
@@ -216,7 +233,7 @@ narrow in aggregate. For 2,048 cases, the 90% coverage standard error is about 0
 | 25% | 1.29 | 0.21237 | 0.32082 | 0.8716 | 0.3196 |
 | 0% (metadata-only) | 0.00 | 0.21587 | 0.32332 | 0.8667 | 0.3156 |
 
-![Controlled evidence removal](figures/natural_prior_baseline/posterior_information_degradation.png)
+![Controlled evidence removal](posterior_information_degradation.png)
 
 Both CRPS and posterior width worsen monotonically in aggregate as measured values are removed. In
 the paired full-versus-metadata-only comparison, CRPS increases by `0.01221 ± 0.00153` and posterior
@@ -231,7 +248,7 @@ uncertainties, and dust context in combinations that remain valid under the trai
 
 ## SNR and natural measurement availability
 
-![Posterior quality by information](figures/natural_prior_baseline/posterior_quality_by_information.png)
+![Posterior quality by information](posterior_quality_by_information.png)
 
 Only 742 of the 2,048 information cases have detected parallax. Across their five SNR bins, CRPS
 increases from `0.119` to `0.262`, posterior SD from `0.248` to about `0.362`, and 90% coverage falls
