@@ -1,13 +1,6 @@
-# Requires Python 3.11
-
-jupyter
-pot
-seaborn
-jaxlib==0.10.0
-jax==0.10.0
-sbi==0.22.0
-tueplots
-sbibm
+# Tested with Python 3.13 and the completed model checkpoints.
+jax==0.6.2
+jaxlib==0.6.2
 numpy>=2.0,<3
 scipy>=1.14,<2
 matplotlib
@@ -15,15 +8,8 @@ corner
 tarp
 wandb
 pyarrow
-dm-haiku<=0.0.11
-optax==0.2.0
-ott-jax
-networkx
-IPython
+dm-haiku==0.0.14
+optax==0.2.5
 jaxtyping
-hydra-core
-hydra-submitit-launcher
-hydra-optuna-sweeper
-omegaconf
-optuna
-pandas
+chex
+pytest

@@ -1,20 +1,13 @@
 
-## Probjax
+# Focused ProbJAX runtime
 
-Simple and highly experimental backend for some probabilistic computations and neural networks in JAX.
+This directory contains only the vendored ProbJAX components required by the astro Simformer:
 
-This checkout currently keeps the subset used by the compact Simformer training workflow in `train_interface`.
+- the empirical product base distribution and variance-exploding SDE;
+- the SDE integrator and its Brownian/linalg helpers;
+- Gaussian Fourier embeddings, attention, and the transformer stack;
+- the JAX compatibility layer used by saved checkpoints.
 
-### Installation
-
-If you have cuda installed, use the following command to install the package:
-
-```bash
-pip install -e ./probjax[cuda]
-```
-
-For CPU-only installs, drop the `[cuda]` extra:
-
-```bash
-pip install -e ./probjax
-```
+It is not the original general-purpose ProbJAX package. Install dependencies through the
+repository-level `requirements.txt` or `requirements_nocuda.txt` and run AstroSimformer from the
+repository root.

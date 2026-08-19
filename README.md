@@ -1,24 +1,27 @@
 
-# All-in-one simulation-based inference
+# AstroSimformer
 
-Amortized Bayesian inference trains neural networks to solve stochastic inference problems using model simulations, thereby making it possible to rapidly perform Bayesian inference for any newly observed data. However, current simulation-based amortized inference methods are simulation-hungry and inflexible: They require the specification of a fixed parametric prior, simulator, and inference tasks ahead of time. Here, we present a new amortized inference method -- the Simformer -- which overcomes these limitations. By training a probabilistic diffusion model with transformer architectures, the Simformer outperforms current state-of-the-art amortized inference approaches on benchmark tasks and is substantially more flexible: It can be applied to models with function-valued parameters, it can handle inference scenarios with missing or unstructured data, and it can sample arbitrary conditionals of the joint distribution of parameters and data, including both posterior and likelihood. We showcase the performance and flexibility of the Simformer on simulators from ecology, epidemiology, and neuroscience, and demonstrate that it opens up new possibilities and application domains for amortized Bayesian inference on simulation-based models.
+AstroSimformer is the focused young-star posterior-inference workflow built on the Simformer
+architecture. It streams the full fields1234 simulated catalog, supports deliberately rebalanced
+age proposals, and evaluates both young-star event probabilities and complete `logAge` posteriors
+under realistic missing measurements.
 
 
 ## Installation
 
-Install the Python dependencies from the repo root. In this trimmed checkout the active code paths are rooted at `probjax/` and `train_interface/`; the older benchmark package layout does not apply here.
+Install the CPU dependencies from the repository root:
 
 ```bash
 pip install -r requirements_nocuda.txt
-pip install -e ./probjax
 ```
 
-For CUDA machines, install the GPU requirements and the CUDA-enabled `probjax` extra:
+For CUDA 12 machines, use the GPU requirements instead:
 
 ```bash
 pip install -r requirements.txt
-pip install -e ./probjax[cuda]
 ```
+
+`probjax/` is a small vendored runtime package and does not require a separate editable install.
 
 ## Repository layout
 
@@ -31,14 +34,10 @@ The repository root contains only the supported young-star workflow and its conf
 | `simformer_config_astro_medium.json` | Production model/training configuration |
 | `run_train.sh` | Site-specific Slurm launcher; inspect local edits before reuse |
 | `train_interface/` | Astro data adapter, experiment wrapper, and trainer |
-| `probjax/` | Local probabilistic/JAX model dependency |
+| `probjax/` | Minimal vendored JAX/SDE/transformer runtime |
 | `tests/` | Focused regression and calibration tests |
-| `archive/legacy_workflows/` | Preserved synthetic, subset-training, and point-regression experiments |
+| `docs/evaluations/` | Model-specific evaluation reports, result tables, and plots |
 | `artifacts/` | Completed local Slurm logs, kept separate from source entry points |
-
-Historical entry points were moved to `archive/legacy_workflows/` so they are not confused with the
-posterior workflow. They remain documented and runnable for provenance but are not the recommended
-handover path.
 
 ## Production training data
 
@@ -498,31 +497,6 @@ use `--resample-young-fraction` or the multi-bin flags when intentionally changi
 model prior. Nonzero
 `--min-young-per-batch` can also alter local batch composition. `--max-stratification-buffer-batches`
 bounds memory when the row-group order is temporarily old-heavy.
-
-The production root is intentionally limited to the streaming astro workflow. Older compact,
-subset-training, and point-regression experiments are preserved under `archive/legacy_workflows/`.
-
-### Creating the plots
-
-In the `figures` folder, we provide notebooks to create the plots from the paper. These notebooks require the experiments (or subsets) to be run first. The experiments needed to create the figure is specified in the README of the respective figure folder.
-
-## Examples
-
-We provide a set of examples to demonstrate the method and its capabilities in the `examples` directory.
-
-This currently includes a
-* [Example 1](example/1_minimal_code_example.ipynb): Minimal code example.<a target="_blank" href="https://colab.research.google.com/github/mackelab/simformer/blob/main/example/1_minimal_code_example.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
-
-* [Example 2](example/2_two_moons_example.ipynb): Two moons interactive plot + guidance <a target="_blank" href="https://colab.research.google.com/github/mackelab/simformer/blob/main/example/2_two_moons_example.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
-
-* [Example 3](example/3_slcp_example.ipynb): SLCP interactive plot.<a target="_blank" href="https://colab.research.google.com/github/mackelab/simformer/blob/main/example/3_slcp_example.ipynb">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a>
-
 
 ## Citation
 

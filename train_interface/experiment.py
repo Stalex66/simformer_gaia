@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import jax.random as jrandom
 
 from probjax._compat import PRNGKeyArray
-from probjax.distributions.discrete import Empirical
+from probjax.distributions.empirical import Empirical
 from probjax.distributions.independent import Independent
 from probjax.distributions.sde import VESDE
 from train_interface.build_transfomer_model import BuildTransformerModel

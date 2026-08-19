@@ -1,2 +1,3 @@
+from .sdeint import get_methods, sdeint
 
-import random
+__all__ = ["get_methods", "sdeint"]
