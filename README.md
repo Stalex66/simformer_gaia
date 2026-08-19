@@ -566,3 +566,41 @@ If you use this code, please cite the following [paper](https://arxiv.org/abs/24
       primaryClass={cs.LG}
 }
 ```
+
+## Completed evaluation: natural-prior streaming baseline
+
+The completed baseline checkpoint
+`model_checkpoint_astro_fields1234_streaming/best_model.pkl` was evaluated on 2026-08-19 using
+the exact validation row IDs in its saved `astro_training_setup.json`. Its training source was:
+
+```text
+/n/holystore01/LABS/itc_lab/Lab/to-Sebastian/filledNANs_emulator_galaxyfull/galaxia_clusters_fields1234_balanced_young_filledNANs.parquet
+```
+
+This is the earlier model that spread young stars across streaming batches at the unchanged natural
+young fraction (`0.0075967`, about 7.8 expected young stars per 1,024-row batch). It did not use the
+new multi-bin age proposal and therefore does not require prior correction. Training stopped after
+46 epochs and selected epoch 26 by validation loss.
+
+The evaluation used 8,192 cases with 512 posterior samples for young-star probability diagnostics,
+plus 2,048 cases with 256 samples at each of five nested evidence levels. Main findings are:
+
+- average precision `0.417`, versus the evaluated sample's `0.0297` prevalence baseline;
+- Brier score `0.02492`, versus `0.02878` for the same-case constant-prevalence predictor;
+- central 50%, 80%, and 90% age-posterior coverage of `50.9%`, `77.6%`, and `87.5%`;
+- mean `logAge` CRPS worsening from `0.2037` to `0.2159` as all measured values are removed;
+- mean posterior age SD broadening from `0.3161` to `0.3233` under the same removal;
+- useful young posterior mass for true young stars: mean `0.0985`, median `0.0605`.
+
+The saved legacy validation set overrepresents young stars (about 3.14% versus 0.76% in the source
+catalog). It is a genuine training-excluded holdout, but it cannot establish catalog-wide
+prevalence calibration or be used to fit a deployment post-calibrator. The evaluation instead
+provides a baseline for ranking, full-posterior coverage, and paired information degradation.
+
+![Baseline young-star reliability](docs/figures/natural_prior_baseline/young_probability_reliability.png)
+
+![Baseline controlled evidence removal](docs/figures/natural_prior_baseline/posterior_information_degradation.png)
+
+See [the full natural-prior baseline evaluation](docs/evaluation_natural_prior_baseline.md) for
+the checkpoint and setup hashes, exact command, training configuration, metric definitions,
+complete interpretation, SNR/availability results, limitations, and all five tracked figures.
