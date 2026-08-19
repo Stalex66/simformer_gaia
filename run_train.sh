@@ -28,4 +28,6 @@ python train_astro_model_streaming.py \
   --max-stratification-buffer-batches 256 \
   --validation-rows 16384 \
   --validation-scan-rows 2000000 \
+  --validation-steps 50 \
+  --early-stopping-patience 300 \
   --wandb-mode online
