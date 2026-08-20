@@ -1909,11 +1909,16 @@ def young_star_cmd_diagnostic(
     if "logAge" not in node_labels:
         raise ValueError("The astro bundle has no logAge node.")
     logage_idx = node_labels.index("logAge")
-    true_logage = np.asarray(
-        data_bundle.raw_data[case_indices, logage_idx, 0], dtype=np.float64
+    true_logage_values = np.asarray(
+        data_bundle.raw_data[case_indices, logage_idx, 0]
     )
-    if np.any(true_logage > float(young_logage_max)):
+    true_threshold = np.asarray(
+        young_logage_max,
+        dtype=true_logage_values.dtype,
+    )
+    if np.any(true_logage_values > true_threshold):
         raise ValueError("young_star_cmd_diagnostic received a non-young test case.")
+    true_logage = true_logage_values.astype(np.float64)
 
     cmd_color, cmd_absolute_g = gaia_cmd_coordinates(data_bundle, case_indices)
     global_row_indices = data_bundle.metadata.get("global_row_indices")
