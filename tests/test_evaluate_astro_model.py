@@ -372,6 +372,86 @@ def test_young_probability_diagnostic_applies_multibin_sample_weights(monkeypatc
     assert arrays["posterior_logage_bin_sample_counts"].tolist() == [[2, 1, 1], [0, 2, 2]]
 
 
+def test_young_star_cmd_diagnostic_splits_recovered_and_missed_cases(
+    monkeypatch,
+    tmp_path,
+):
+    raw_data = np.asarray(
+        [
+            [[7.0], [1.0], [16.0], [15.0], [14.0], [1.0]],
+            [[7.2], [10.0], [21.0], [20.0], [19.0], [1.0]],
+            [[7.4], [2.0], [18.0], [17.0], [16.0], [1.0]],
+            [[7.6], [4.0], [19.5], [18.5], [17.5], [1.0]],
+        ],
+        dtype=np.float32,
+    )
+    bundle = SimpleNamespace(
+        raw_data=raw_data,
+        observed_training_data=raw_data,
+        node_features=np.ones((4, 6, 1), dtype=np.float32),
+        global_features=None,
+        metadata={
+            "node_labels": [
+                "logAge",
+                "rad",
+                "GAIA_GAIA3.Gbp_mag",
+                "GAIA_GAIA3.G_mag",
+                "GAIA_GAIA3.Grp_mag",
+                "observable",
+            ],
+            "theta_node_ids": [0, 1],
+            "observable_node_ids": [2, 3, 4, 5],
+            "node_feature_names": ["observable_flag"],
+            "global_row_indices": [400, 401, 402, 403],
+        },
+    )
+    posterior_logages = {
+        0: [7.0] * 8,
+        1: [7.0] * 4 + [8.0] * 4,
+        2: [7.0] * 2 + [8.0] * 6,
+        3: [8.0] * 8,
+    }
+
+    def fake_sample_case(_experiment, _bundle, *, case_index, num_samples, **_kwargs):
+        assert num_samples == 8
+        samples = np.zeros((num_samples, 6), dtype=np.float32)
+        samples[:, 0] = posterior_logages[case_index]
+        return samples
+
+    monkeypatch.setattr(evaluator, "sample_case", fake_sample_case)
+    summary = evaluator.young_star_cmd_diagnostic(
+        SimpleNamespace(),
+        bundle,
+        tmp_path,
+        case_indices=np.arange(4, dtype=np.int32),
+        num_samples=8,
+        probability_threshold=0.5,
+        young_logage_max=7.8,
+        subset_probability=1.0,
+        training_young_fraction=0.25,
+        target_young_fraction=None,
+        training_logage_bin_prior=None,
+        target_logage_bin_fractions=None,
+        post_calibration=None,
+        progress_every=0,
+        seed=3,
+    )
+
+    assert summary["posterior_adjustment"] == "raw_model_posterior"
+    assert summary["recovered_count"] == 2
+    assert summary["missed_count"] == 2
+    assert summary["recovery_fraction"] == pytest.approx(0.5)
+    assert summary["cmd_case_count"] == 4
+    assert (tmp_path / "young_star_recovery_cmd.png").exists()
+    assert (tmp_path / "young_star_recovery_cmd_summary.json").exists()
+    with (tmp_path / "young_star_recovery_cmd.csv").open(newline="") as handle:
+        records = list(csv.DictReader(handle))
+    assert [record["recovered"] for record in records] == ["True", "True", "False", "False"]
+    assert [float(record["gaia_bp_rp"]) for record in records] == pytest.approx([2.0] * 4)
+    assert float(records[0]["absolute_gaia_g"]) == pytest.approx(5.0)
+    assert float(records[1]["absolute_gaia_g"]) == pytest.approx(5.0)
+
+
 def test_information_degradation_diagnostic_writes_nested_stress_test_outputs(
     monkeypatch,
     tmp_path,

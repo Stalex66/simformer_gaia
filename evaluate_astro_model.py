@@ -77,6 +77,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--young-probability-bins", type=int, default=10)
     parser.add_argument("--young-probability-progress-every", type=int, default=25)
     parser.add_argument(
+        "--young-cmd-samples",
+        type=int,
+        default=0,
+        help=(
+            "Posterior samples per true-young test star for the recovered-versus-missed "
+            "Gaia CMD diagnostic; 0 disables it."
+        ),
+    )
+    parser.add_argument(
+        "--young-cmd-probability-threshold",
+        type=float,
+        default=0.10,
+        help=(
+            "Classify a true-young star as recovered when its scoring posterior young "
+            "probability is at least this value."
+        ),
+    )
+    parser.add_argument("--young-cmd-progress-every", type=int, default=25)
+    parser.add_argument(
         "--young-probability-target-young-fraction",
         type=float,
         default=None,
@@ -1747,6 +1766,272 @@ def posterior_logage_case_metrics(
     }
 
 
+def gaia_cmd_coordinates(
+    data_bundle: ExperimentDataBundle,
+    case_indices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return simulated-truth Gaia BP-RP and absolute G for selected cases.
+
+    The catalog stores ``rad`` in kpc, so the distance modulus is
+    ``5 log10(rad_kpc) + 10``. Truth coordinates keep intrinsically valid stars in
+    this morphology diagnostic even when one or more Gaia measurements are
+    naturally missing.
+    """
+
+    node_labels = list(data_bundle.metadata["node_labels"])
+    required = [
+        "rad",
+        "GAIA_GAIA3.Gbp_mag",
+        "GAIA_GAIA3.G_mag",
+        "GAIA_GAIA3.Grp_mag",
+    ]
+    missing = [label for label in required if label not in node_labels]
+    if missing:
+        raise ValueError(f"The astro bundle is missing Gaia CMD nodes: {missing}")
+
+    indices = np.asarray(case_indices, dtype=np.int64)
+    values = np.asarray(data_bundle.raw_data)
+    distance_kpc = values[indices, node_labels.index("rad"), 0].astype(np.float64)
+    bp = values[
+        indices, node_labels.index("GAIA_GAIA3.Gbp_mag"), 0
+    ].astype(np.float64)
+    g_mag = values[
+        indices, node_labels.index("GAIA_GAIA3.G_mag"), 0
+    ].astype(np.float64)
+    rp = values[
+        indices, node_labels.index("GAIA_GAIA3.Grp_mag"), 0
+    ].astype(np.float64)
+    color = bp - rp
+    with np.errstate(divide="ignore", invalid="ignore"):
+        absolute_g = g_mag - 5.0 * np.log10(distance_kpc) - 10.0
+    absolute_g = np.where(distance_kpc > 0.0, absolute_g, np.nan)
+    return color, absolute_g
+
+
+def plot_young_star_recovery_cmd(
+    output_dir: Path,
+    *,
+    color: np.ndarray,
+    absolute_g: np.ndarray,
+    probabilities: np.ndarray,
+    probability_threshold: float,
+) -> dict[str, Any]:
+    color = np.asarray(color, dtype=np.float64)
+    absolute_g = np.asarray(absolute_g, dtype=np.float64)
+    probabilities = np.asarray(probabilities, dtype=np.float64)
+    if not (color.shape == absolute_g.shape == probabilities.shape):
+        raise ValueError("CMD coordinates and probabilities must have identical shapes.")
+
+    finite = (
+        np.isfinite(color)
+        & np.isfinite(absolute_g)
+        & np.isfinite(probabilities)
+    )
+    recovered = probabilities >= float(probability_threshold)
+    groups = [
+        (recovered, "Recovered true-young stars", "#16865c", ">="),
+        (~recovered, "Missed true-young stars", "#d95f02", "<"),
+    ]
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 5.0), sharex=True, sharey=True)
+    for ax, (group_mask, title, point_color, comparison) in zip(axes, groups):
+        ax.scatter(
+            color[finite],
+            absolute_g[finite],
+            s=12,
+            color="0.82",
+            alpha=0.32,
+            linewidths=0,
+            label="all true-young stars",
+        )
+        selected = finite & group_mask
+        ax.scatter(
+            color[selected],
+            absolute_g[selected],
+            s=24,
+            color=point_color,
+            alpha=0.82,
+            linewidths=0.25,
+            edgecolors="white",
+            label=f"shown: {int(selected.sum())}",
+        )
+        ax.set_title(
+            f"{title}\n"
+            f"$p_{{\\mathrm{{young}}}} {comparison} {100.0 * probability_threshold:g}\\%$"
+        )
+        ax.set_xlabel(r"True Gaia $G_{\rm BP}-G_{\rm RP}$ [mag]")
+        ax.grid(alpha=0.2)
+        ax.legend(loc="best", frameon=True)
+    axes[0].set_ylabel(r"True absolute Gaia $G$ [mag]")
+    axes[0].invert_yaxis()
+    fig.suptitle("Recovery of true-young validation stars across the Gaia CMD")
+    fig.tight_layout()
+    path = output_dir / "young_star_recovery_cmd.png"
+    fig.savefig(path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return {
+        "plot": str(path),
+        "cmd_case_count": int(finite.sum()),
+        "cmd_recovered_count": int((finite & recovered).sum()),
+        "cmd_missed_count": int((finite & ~recovered).sum()),
+    }
+
+
+def young_star_cmd_diagnostic(
+    experiment: SimformerExperiment,
+    data_bundle: ExperimentDataBundle,
+    output_dir: Path,
+    *,
+    case_indices: np.ndarray,
+    num_samples: int,
+    probability_threshold: float,
+    young_logage_max: float,
+    subset_probability: float,
+    training_young_fraction: float | None,
+    target_young_fraction: float | None,
+    training_logage_bin_prior: dict[str, Any] | None,
+    target_logage_bin_fractions: np.ndarray | None,
+    post_calibration: dict[str, Any] | None,
+    progress_every: int,
+    seed: int,
+) -> dict[str, Any]:
+    if int(num_samples) == 0:
+        return {"case_count": 0, "skipped": True}
+    if int(num_samples) < 0:
+        raise ValueError("young_cmd_samples must be non-negative.")
+    if not 0.0 <= float(probability_threshold) <= 1.0:
+        raise ValueError("young_cmd_probability_threshold must be in [0, 1].")
+
+    case_indices = np.asarray(case_indices, dtype=np.int32)
+    if case_indices.size == 0:
+        return {"case_count": 0, "skipped": True}
+    node_labels = list(data_bundle.metadata["node_labels"])
+    if "logAge" not in node_labels:
+        raise ValueError("The astro bundle has no logAge node.")
+    logage_idx = node_labels.index("logAge")
+    true_logage = np.asarray(
+        data_bundle.raw_data[case_indices, logage_idx, 0], dtype=np.float64
+    )
+    if np.any(true_logage > float(young_logage_max)):
+        raise ValueError("young_star_cmd_diagnostic received a non-young test case.")
+
+    cmd_color, cmd_absolute_g = gaia_cmd_coordinates(data_bundle, case_indices)
+    global_row_indices = data_bundle.metadata.get("global_row_indices")
+    post_calibration_intercept = (
+        None
+        if not post_calibration or not bool(post_calibration.get("enabled"))
+        else float(post_calibration["logit_intercept"])
+    )
+    rng = np.random.default_rng(seed)
+    records: list[dict[str, Any]] = []
+    adjustment_methods: set[str] = set()
+    for offset, case_index in enumerate(case_indices):
+        condition_node_ids = subset_condition_node_ids(
+            get_condition_node_ids(data_bundle, int(case_index)),
+            rng=rng,
+            subset_probability=subset_probability,
+        )
+        samples = sample_case(
+            experiment,
+            data_bundle,
+            key=jrandom.PRNGKey(seed + 50_000 + offset),
+            case_index=int(case_index),
+            num_samples=int(num_samples),
+            condition_node_ids=condition_node_ids,
+        )
+        posterior_logage = np.asarray(samples[:, logage_idx], dtype=np.float64)
+        weights, adjustment_method = posterior_adjustment_weights(
+            posterior_logage,
+            young_logage_max=young_logage_max,
+            training_young_fraction=training_young_fraction,
+            target_young_fraction=target_young_fraction,
+            training_logage_bin_prior=training_logage_bin_prior,
+            target_logage_bin_fractions=target_logage_bin_fractions,
+            post_calibration_intercept=post_calibration_intercept,
+        )
+        adjustment_methods.add(adjustment_method)
+        raw_probability = float(
+            np.mean(posterior_logage <= float(young_logage_max))
+        )
+        scoring_probability = float(
+            np.sum(weights[posterior_logage <= float(young_logage_max)])
+        )
+        records.append(
+            {
+                "case_index": int(case_index),
+                "global_row_index": (
+                    None
+                    if global_row_indices is None
+                    else int(global_row_indices[int(case_index)])
+                ),
+                "true_logage": float(true_logage[offset]),
+                "gaia_bp_rp": float(cmd_color[offset]),
+                "absolute_gaia_g": float(cmd_absolute_g[offset]),
+                "young_probability_raw": raw_probability,
+                "young_probability_scoring": scoring_probability,
+                "recovered": bool(scoring_probability >= probability_threshold),
+                "conditioned_node_count": int(condition_node_ids.size),
+                "posterior_effective_sample_size": float(
+                    1.0 / np.square(weights).sum()
+                ),
+            }
+        )
+        if int(progress_every) > 0 and (
+            (offset + 1) % int(progress_every) == 0
+            or offset + 1 == case_indices.size
+        ):
+            print(
+                "Young-star Gaia CMD: "
+                f"sampled {offset + 1}/{int(case_indices.size)} true-young cases",
+                flush=True,
+            )
+
+    if len(adjustment_methods) != 1:
+        raise ValueError("Inconsistent posterior adjustments across young-star CMD cases.")
+    scoring_probabilities = np.asarray(
+        [record["young_probability_scoring"] for record in records],
+        dtype=np.float64,
+    )
+    recovered = scoring_probabilities >= float(probability_threshold)
+    plot_summary = plot_young_star_recovery_cmd(
+        output_dir,
+        color=cmd_color,
+        absolute_g=cmd_absolute_g,
+        probabilities=scoring_probabilities,
+        probability_threshold=probability_threshold,
+    )
+
+    predictions_path = output_dir / "young_star_recovery_cmd.csv"
+    with predictions_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
+
+    summary = {
+        "case_count": int(case_indices.size),
+        "true_young_count": int(case_indices.size),
+        "posterior_samples_per_case": int(num_samples),
+        "young_logage_max": float(young_logage_max),
+        "probability_threshold": float(probability_threshold),
+        "classification_rule": "young_probability_scoring >= probability_threshold",
+        "posterior_adjustment": next(iter(adjustment_methods)),
+        "recovered_count": int(recovered.sum()),
+        "missed_count": int((~recovered).sum()),
+        "recovery_fraction": float(recovered.mean()),
+        "cmd_coordinate_source": "simulated_truth",
+        "cmd_color_definition": "GAIA_GAIA3.Gbp_mag - GAIA_GAIA3.Grp_mag",
+        "cmd_absolute_g_definition": (
+            "GAIA_GAIA3.G_mag - 5*log10(rad_kpc) - 10"
+        ),
+        "predictions_csv": str(predictions_path),
+        **plot_summary,
+    }
+    summary_path = output_dir / "young_star_recovery_cmd_summary.json"
+    summary["summary_json"] = str(summary_path)
+    save_json(summary, summary_path)
+    return summary
+
+
 def _mean_standard_error(values: np.ndarray) -> float:
     values = np.asarray(values, dtype=np.float64)
     if values.size < 2:
@@ -2479,6 +2764,10 @@ def main() -> None:
         raise ValueError("young_probability_samples must be positive when calibration is enabled.")
     if args.young_probability_cases > 0 and args.young_probability_bins <= 0:
         raise ValueError("young_probability_bins must be positive when calibration is enabled.")
+    if args.young_cmd_samples < 0:
+        raise ValueError("young_cmd_samples must be non-negative.")
+    if not 0.0 <= args.young_cmd_probability_threshold <= 1.0:
+        raise ValueError("young_cmd_probability_threshold must be in [0, 1].")
     if (
         args.young_probability_target_young_fraction is not None
         and not 0.0 < args.young_probability_target_young_fraction < 1.0
@@ -2706,6 +2995,24 @@ def main() -> None:
         seed=args.eval_seed + 70,
     )
 
+    young_star_cmd = young_star_cmd_diagnostic(
+        experiment,
+        test_bundle,
+        output_dir,
+        case_indices=np.flatnonzero(young_mask).astype(np.int32),
+        num_samples=args.young_cmd_samples,
+        probability_threshold=args.young_cmd_probability_threshold,
+        young_logage_max=args.young_logage_max,
+        subset_probability=args.condition_subset_probability,
+        training_young_fraction=training_young_fraction_from_setup(setup),
+        target_young_fraction=args.young_probability_target_young_fraction,
+        training_logage_bin_prior=training_logage_bin_prior,
+        target_logage_bin_fractions=target_logage_bin_fractions,
+        post_calibration=young_probability_calibration.get("post_calibration"),
+        progress_every=args.young_cmd_progress_every,
+        seed=args.eval_seed + 75,
+    )
+
     information_degradation = information_degradation_diagnostic(
         experiment,
         test_bundle,
@@ -2778,6 +3085,7 @@ def main() -> None:
         "corners": corner_summaries,
         "posterior_mean": posterior_mean,
         "young_probability_calibration": young_probability_calibration,
+        "young_star_cmd": young_star_cmd,
         "information_degradation": information_degradation,
         "tarp": tarp_summaries,
     }
