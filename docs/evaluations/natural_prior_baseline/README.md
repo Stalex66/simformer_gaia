@@ -6,6 +6,8 @@
 - Evaluation date: 2026-08-19
 - Slurm job: `40258236` (`COMPLETED`, exit code 0, runtime 01:42:23)
 - Evaluator source commit: `9901ef2` (`Prepare young-star posterior handoff`)
+- True-young CMD follow-up: 2026-08-20, Slurm job `40563550`, source commit `2668be9`
+- True-old CMD follow-up: 2026-08-20, Slurm job `40595228` (`COMPLETED`, runtime 01:59:14)
 
 ## Executive summary
 
@@ -23,6 +25,11 @@ The baseline learned useful age information. Its young-star average precision is
 with the evaluated sample's `0.0297` prevalence baseline. Its Brier score is `0.02492`, about 13.4%
 better than the constant-prevalence score on the same cases. True young stars receive mean posterior
 young mass `0.0985` and median mass `0.0605`.
+
+At the fixed $p_Y\geq0.10$ CMD operating point, the model recovers 169 of 515 true-young stars
+(`32.82%`) while falsely classifying 147 of 15,869 true-old stars as young (`0.926%`). The selected
+set contains 169 true positives and 147 false positives, corresponding to `53.48%` precision on
+this prevalence-biased validation population.
 
 The complete age posterior is reasonably but not perfectly calibrated. The central 50% interval
 covers `50.9%` of cases, while the 80% and 90% intervals cover only `77.6%` and `87.5%`. The latter
@@ -42,6 +49,8 @@ information and/or that the model uses measured values only moderately.
 | Average precision | 0.41748 | 0.02966 prevalence baseline |
 | Brier score | 0.02492 | 0.02878 constant-prevalence score |
 | Log loss | 0.11040 | Lower is better |
+| True-young recovery at $p_Y\geq0.10$ | 169 / 515 (32.82%) | All true-young validation stars |
+| True-old false-positive rate at $p_Y\geq0.10$ | 147 / 15,869 (0.926%) | All true-old validation stars |
 | Mean `logAge` CRPS | 0.20366 | Full naturally available evidence |
 | Mean posterior `logAge` SD | 0.31614 dex | Full naturally available evidence |
 | 50% / 80% / 90% coverage | 0.509 / 0.776 / 0.875 | Central credible intervals |
@@ -67,6 +76,8 @@ reliability cannot be transported directly to the source catalog.
 | Training log | `train_26173155.out` (server-local, ignored by Git) |
 | Evaluator | `evaluate_astro_model.py` at commit `9901ef2` |
 | Raw evaluation output | `/n/home12/sratzenboeck/code/AstroSimformer/evaluation_outputs_astro_fields1234_natural_prior_full_20260819` |
+| True-young CMD output | `/n/home12/sratzenboeck/code/AstroSimformer/evaluation_outputs_astro_fields1234_natural_prior_young_cmd_20260820` |
+| True-old CMD output | `/n/home12/sratzenboeck/code/AstroSimformer/evaluation_outputs_astro_fields1234_natural_prior_old_cmd_20260820` |
 
 The evaluation reconstructs the exact 16,384 validation row IDs stored in the setup JSON, verifies
 the IDs, and confirms that they were excluded from every streaming training epoch. It does not use
@@ -124,6 +135,30 @@ python -u evaluate_astro_model.py \
 No prior correction was used because the training batches preserved the source age prior. No
 post-calibration intercept was fitted because the legacy validation set is not representative of
 the source population.
+
+### Thresholded Gaia CMD procedure
+
+The CMD diagnostics are thresholded classification views of the same posterior event probability;
+they are not separate point-age estimators. The evaluator reconstructed all 16,384 saved validation
+rows and split them at `logAge <= 7.8`, including stars exactly on the young boundary. This produced
+515 true-young and 15,869 true-old cases. For each case, it drew 512 posterior samples while
+conditioning on all naturally available measurements and metadata, then computed
+
+$$
+p_Y(x)=\frac{1}{512}\sum_{s=1}^{512}
+\mathbf{1}[\mathrm{logAge}_s\leq7.8].
+$$
+
+Because this checkpoint retained the natural training prior, the plotted score is the raw model
+posterior: no prior correction or post-calibration was applied. A star was classified as young when
+$p_Y\geq0.10$. The 10% threshold was fixed in advance for these diagnostics and was not optimized on
+the validation labels.
+
+CMD positions use simulated-truth quantities so intrinsically valid stars remain in the morphology
+view even when Gaia measurements are naturally missing. The horizontal coordinate is
+`GAIA_GAIA3.Gbp_mag - GAIA_GAIA3.Grp_mag`; the vertical coordinate is
+`GAIA_GAIA3.G_mag - 5*log10(rad_kpc) - 10`. Thus the plot describes where recovery occurs in the
+simulated population, not a directly observable catalog-selection diagram.
 
 ### Probability and posterior metrics
 
@@ -203,6 +238,29 @@ shows that the posterior places useful young mass on true young stars:
 With 512 posterior draws, raw probabilities have resolution `1/512 = 0.001953`. Rare-event
 probabilities near the 0.76% source prevalence still have substantial Monte Carlo noise, so larger
 posterior sample counts are preferable for final deployment-level calibration.
+
+## Thresholded classification across the Gaia CMD
+
+### True-young recovery
+
+![Recovered and missed true-young stars across the Gaia CMD](young_star_recovery_cmd.png)
+
+At the fixed $p_Y\geq0.10$ threshold, 169 of all 515 true-young validation stars are recovered and
+346 are missed, for a recovery fraction of `0.3282`. Each panel repeats the full true-young CMD in
+gray and highlights one threshold outcome. The colored points show that both recovered and missed
+objects span the simulated young-star sequence; the figure is therefore a morphology diagnostic,
+not evidence for a clean CMD cut.
+
+### True-old false positives
+
+![False-positive and correctly rejected true-old stars across the Gaia CMD](old_star_false_positive_cmd.png)
+
+At the same threshold, 147 of 15,869 true-old stars are false positives and 15,722 are correctly
+rejected, giving a false-positive rate of `0.009263`. Each panel again shows the full true-old CMD
+in gray and highlights one classification outcome. False positives are distributed across the
+simulated old-star CMD rather than forming a single clean morphology cut. Together, the two CMD
+diagnostics give the complete threshold confusion counts: 169 true positives, 346 false negatives,
+147 false positives, and 15,722 true negatives.
 
 ## Full `logAge` posterior results
 

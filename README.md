@@ -160,6 +160,9 @@ python evaluate_astro_model.py \
   --young-probability-cases 4096 \
   --young-probability-samples 128 \
   --young-probability-bins 10 \
+  --young-cmd-samples 128 \
+  --old-cmd-samples 128 \
+  --young-cmd-probability-threshold 0.10 \
   --corner-cases 0 \
   --posterior-mean-cases 0 \
   --tarp-cases 0
@@ -168,10 +171,15 @@ python evaluate_astro_model.py \
 For a quick server smoke test, first use `--young-probability-cases 128`. The full run writes
 per-star posterior masses to `young_probability_predictions.csv`, plus reliability and
 precision-recall plots and Brier score, log loss, calibration error, and mean posterior young
-probability in `astro_evaluation_summary.json`. The cases are sampled without selecting on true
-age, so their mean posterior young probability can be compared directly with the holdout young
-fraction. Do not use `--strict-holdout` with a streaming checkpoint; `--test-source validation`
-is the exact holdout for that training mode.
+probability in `astro_evaluation_summary.json`. When `--young-cmd-samples` is positive, it also
+evaluates every true-young test star and plots recovered versus missed stars on a simulated-truth
+Gaia BP-RP versus absolute-G CMD. When `--old-cmd-samples` is positive, the complementary plot
+evaluates every true-old star and splits false-positive young classifications from correct
+rejections. Both diagnostics use `--young-cmd-probability-threshold`; the default 0.10 threshold is
+configurable and is not an optimized decision boundary. The calibration cases are sampled without
+selecting on true age, so their mean posterior young probability can be compared directly with the
+holdout young fraction. Do not use `--strict-holdout` with a streaming checkpoint;
+`--test-source validation` is the exact holdout for that training mode.
 
 `--young-probability-target-young-fraction` is optional and must describe a target population
 chosen independently of the evaluated labels. It restores that prior from the effective model
@@ -219,9 +227,10 @@ posterior, and a broad posterior can be correct when the measurements are weak o
 Evaluation results are maintained as model-specific reports:
 
 - [completed natural-prior baseline evaluation](docs/evaluations/natural_prior_baseline/README.md),
-  including result tables and all five evaluation plots;
-- [multi-bin age-resampled evaluation](docs/evaluations/multi_bin_age_resampled/README.md), which
-  tracks the active training run and will hold its final corrected results and plots.
+  including result tables and all seven evaluation plots;
+- [completed multi-bin age-resampled evaluation](docs/evaluations/multi_bin_age_resampled/README.md),
+  including source-prior correction, held-out post-calibration, posterior diagnostics, and all nine
+  evaluation plots.
 
 #### Data, code, and model lineage
 
@@ -238,15 +247,16 @@ must update the parquet path; checkpoint setup JSON files retain the original ab
 | Full-catalog statistics | `model_checkpoint_astro_fields1234_age_bins_stats_smoke/astro_streaming_stats.json` | Frozen normalization and source-age counts used by the age-bin run |
 | Existing natural-prior model | `model_checkpoint_astro_fields1234_streaming/best_model.pkl` | Completed baseline checkpoint available for evaluation |
 | Existing model setup | `model_checkpoint_astro_fields1234_streaming/astro_training_setup.json` | Exact features, normalization, training prior, and saved validation row IDs |
-| Active age-bin model | `model_checkpoint_astro_fields1234_streaming_agebins10/best_model.pkl` | Best completed epoch from Slurm job `39632315`; file changes while training continues |
-| Active model setup | `model_checkpoint_astro_fields1234_streaming_agebins10/astro_training_setup.json` | Seven-bin proposal and proportional validation metadata |
-| Evaluator | `evaluate_astro_model.py` | Calibration, proper posterior scores, coverage, SNR/availability strata, evidence removal |
-| Completed evaluation | `docs/evaluations/natural_prior_baseline/README.md` | Results, interpretation, provenance, and all baseline plots |
-| Active-run evaluation | `docs/evaluations/multi_bin_age_resampled/README.md` | Frozen-checkpoint protocol and pending result table for the age-resampled model |
+| Frozen age-bin model | `evaluation_checkpoint_snapshots/agebins10_job39632315_epoch420/best_model.pkl` | Immutable best checkpoint from completed epoch 420 of Slurm job `39632315` |
+| Frozen age-bin setup | `evaluation_checkpoint_snapshots/agebins10_job39632315_epoch420/astro_training_setup.json` | Seven-bin proposal, proportional validation metadata, and exact saved validation row IDs |
+| Evaluator | `evaluate_astro_model.py` | Calibration, young/old Gaia CMD classification, proper posterior scores, coverage, SNR/availability strata, evidence removal |
+| Natural-prior evaluation | `docs/evaluations/natural_prior_baseline/README.md` | Results, interpretation, provenance, and all baseline plots |
+| Age-resampled evaluation | `docs/evaluations/multi_bin_age_resampled/README.md` | Completed corrected results, provenance, interpretation, and all age-resampled plots |
 | Focused tests | `tests/test_evaluate_astro_model.py`, `tests/test_astro_age_resampling.py` | Calibration math, validation reconstruction, resampling, and degradation-suite tests |
 
-The active training command is equivalent to the following. It starts from scratch, uses the full
-statistics file, and writes to a directory separate from the completed baseline model:
+The completed age-bin training run used a command equivalent to the following. It started from
+scratch, used the full statistics file, and wrote to a directory separate from the completed
+baseline model:
 
 ```bash
 python -u train_astro_model_streaming.py \
@@ -400,9 +410,10 @@ with all plots in the
 average precision is `0.41748`, but its prevalence-based reliability curve must not be transported
 to the source catalog or used to fit a deployment post-calibrator.
 
-The active age-bin model fixes both experimental-design issues: it has much more young training
+The evaluated age-bin model fixes both experimental-design issues: it has much more young training
 support, and its proportional validation draw contains 0.8118% young, close to the 0.7597% source
-fraction. Final conclusions must come from that model after training completes.
+fraction. Its epoch-420 checkpoint was frozen after the original job reached its wall-time limit
+and was then evaluated independently.
 
 #### Posterior evaluation suite
 
@@ -484,10 +495,11 @@ stars had detected parallax and only three were young, so none of these numbers 
 calibration conclusion; they verify checkpoint loading, exact holdout reconstruction, sampling,
 aggregation, and plot generation.
 
-The exact frozen-checkpoint procedure, final command, pending result table, plot inventory, and
-review checklist for the active model are maintained in its
+The exact frozen-checkpoint provenance, completed command, corrected result tables, and all nine
+plots are maintained in the
 [multi-bin age-resampled evaluation README](docs/evaluations/multi_bin_age_resampled/README.md).
-Do not evaluate its mutable checkpoint as the final model while training is active.
+The separate warm-start continuation writes to another checkpoint directory and cannot mutate the
+evaluated epoch-420 snapshot.
 
 For quick debugging only, add `--stats-scan-rows 100000 --steps-per-epoch 10`. Do not use
 those caps for the actual full-data run.
@@ -518,10 +530,11 @@ If you use this code, please cite the following [paper](https://arxiv.org/abs/24
 | Model | Training age prior | Evaluation status | Young AP | Brier score | Mean `logAge` CRPS | 90% coverage |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | [Natural-prior baseline](docs/evaluations/natural_prior_baseline/README.md) | Source prior; 0.760% young | Completed | 0.41748 | 0.02492 | 0.20366 | 0.8755 |
-| [Multi-bin age-resampled](docs/evaluations/multi_bin_age_resampled/README.md) | Seven-bin proposal; 10% young | Training; final evaluation pending | Pending | Pending | Pending | Pending |
+| [Multi-bin age-resampled](docs/evaluations/multi_bin_age_resampled/README.md) | Seven-bin proposal; 10% young | Completed; source-prior corrected | 0.22320 | 0.00706 | 0.16206 | 0.8994 |
 
-The baseline is the currently available evaluated model. It ranks young stars usefully and its
-posterior degrades sensibly as measured values are removed, but its legacy holdout overrepresents
-young stars and cannot establish source-population probability calibration. The active multi-bin
-model has more young training support and a source-representative validation design; its posterior
-must be corrected back to the source age-bin prior before the final comparison is filled in.
+Both evaluations are complete. The baseline ranks young stars usefully and its posterior degrades
+sensibly as measured values are removed, but its legacy holdout overrepresents young stars and
+cannot establish source-population probability calibration. The multi-bin model uses a
+source-representative validation design and restores the source age-bin prior through posterior
+importance weighting. Its probability scores should not be compared naively with the baseline's
+because their evaluated prevalences differ; its full-posterior CRPS and coverage are stronger.
